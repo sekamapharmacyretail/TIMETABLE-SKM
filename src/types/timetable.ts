@@ -37,14 +37,47 @@ export type CodeColorGroup =
   | 'leave'
   | 'holiday';
 
+export type ShiftCalculationCategory =
+  | 'working_shift'
+  | 'paid_leave'
+  | 'unpaid_leave'
+  | 'rest_day'
+  | 'public_holiday_off'
+  | 'replacement_leave'
+  | 'not_applicable';
+
+export type LeaveCreditSource = 'code_hours' | 'scheduled_hours';
+
 export interface ShiftCodeConfig {
   code: ShiftCode;
   groupLabel: string;
-  colorGroup: CodeColorGroup;
+  colorGroup: CodeColorGroup; // Presentation colour ONLY, separate from category
   meaning: string;
+  // Legacy decimal-hour fields preserved verbatim during migration
   workingHours: number | null;
   paidHours: number | null;
   ruleNotes: string;
+  // Extended RMS calculation fields (integer minutes internally)
+  category?: ShiftCalculationCategory | null;
+  grossMinutes?: number | null;
+  unpaidBreakMinutes?: number | null;
+  netWorkingMinutes?: number | null;
+  startTime?: string; // Optional HH:MM
+  endTime?: string; // Optional HH:MM
+  isOvernight?: boolean;
+  leaveCreditMinutes?: number | null;
+  absenceMinutes?: number | null; // For UL / UL1 duration tracking
+  leaveCreditSource?: LeaveCreditSource | null; // Optional per-code override
+}
+
+export type WeekdayKey = 'sun' | 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat';
+
+export interface WeekdayScheduleTemplate {
+  id: string;
+  effectiveFrom: string; // YYYY-MM-DD
+  minutesByDay: Record<WeekdayKey, number | null>;
+  weeklyMinutes: number;
+  notes?: string;
 }
 
 export type StaffPosition =
@@ -73,23 +106,135 @@ export interface StaffMember {
   position: StaffPosition;
   status: StaffStatus;
   statusQualifier: StatusQualifier;
-  statusDate: string;
+  statusDate: string; // Display/status date ONLY — never used as joining date
   weeklyHours: WeeklyHoursOption;
   active: boolean;
+  // Extended RMS fields
+  customWeeklyHours?: number | null; // Numeric weekly hours (used for Other or explicit override)
+  outletRegion?: string; // Matches holiday outlet/region or 'All'
+  employmentStartDate?: string; // YYYY-MM-DD explicit joining date
+  employmentLastDay?: string; // YYYY-MM-DD explicit inclusive last working day
+  scheduleTemplates?: WeekdayScheduleTemplate[]; // Effective-dated Sun–Sat templates
+  basicMonthlySalary?: number | null; // Strictly for optional monetary estimate only
 }
 
 export type ApprovalState = 'Pending' | 'Approved' | 'Needs Review';
 
+export interface ReferenceHoursOverride {
+  staffId: string;
+  periodKey: string;
+  overrideMinutes: number;
+  calculatedMinutes: number;
+  reason: string;
+  approvedByEmail: string;
+  approvedAt: string; // ISO timestamp
+}
+
+export interface PeriodReportSnapshotSummary {
+  periodKey: string;
+  periodLabel: string;
+  startDate: string;
+  endDate: string;
+  referenceMethod: ReferenceHoursMethod;
+  referenceMinutes: number | null;
+  calculatedReferenceMinutes: number | null;
+  referenceOverridden: boolean;
+  actualMinutes: number | null;
+  paidLeaveMinutes: number | null;
+  phOffCreditMinutes: number | null;
+  totalPaidMinutes: number | null;
+  varianceMinutes: number | null;
+  varianceExplanation: string;
+  ulOccurrences: number;
+  ulMinutes: number | null;
+  normalOtMinutes: number | null;
+  phWithinMinutes: number | null;
+  phAboveMinutes: number | null;
+  rlEarnedCount: number;
+  rlTakenCount: number;
+  rlBalanceCount: number;
+  latenessMinutes: number;
+  status: 'ok' | 'needs_configuration' | 'provisional';
+  configVersion: number;
+  rulesEffectiveFrom: string;
+  approvedAt: string;
+  approvedByEmail: string;
+}
+
 export interface StaffMonthMeta {
   approval: ApprovalState;
   remarks: string;
+  latenessMinutes?: number; // Non-negative manual monthly minutes
+  referenceOverride?: ReferenceHoursOverride | null;
+  approvedSnapshot?: PeriodReportSnapshotSummary | null;
+  needsReviewReason?: string;
 }
 
 export interface PublicHoliday {
   id: string;
-  date: string; // YYYY-MM-DD
+  date: string; // YYYY-MM-DD (applicable / observed date)
+  actualDate?: string; // YYYY-MM-DD (optional original date if observed differs)
   name: string;
+  outletRegion?: string; // 'All' or specific outlet/region name
   isSamplePlaceholder?: boolean;
+}
+
+export type ReferenceHoursMethod = 'weekday_template' | 'average_calendar';
+
+export type LeaveOtTreatment = 'reduces_requirement' | 'full_target_worked_only';
+
+export interface CalculationSettings {
+  effectiveFrom: string; // YYYY-MM-DD
+  referenceHoursMethod: ReferenceHoursMethod;
+  leaveCreditSource: LeaveCreditSource;
+  normalOtMultiplier: number; // Default 1.5
+  phWorkThresholdMinutes: number; // Default 480 (8 hours)
+  phMultiplierWithin: number; // Default 2
+  phMultiplierAbove: number; // Default 3
+  leaveOtTreatment: LeaveOtTreatment;
+  monetaryEstimatesEnabled: boolean;
+  hourlyRateDivisorDays: number; // Default 26
+  hourlyRateDivisorHours: number; // Default 8
+  defaultOutletRegion: string; // Default 'All'
+  deductLatenessAutomatically: boolean; // Default false
+}
+
+export interface BalancingPeriodException {
+  id: string;
+  startDate: string; // YYYY-MM-DD inclusive
+  endDate: string; // YYYY-MM-DD inclusive
+  staffIds: string[]; // Affected staff IDs
+  combinedReferenceMinutes: number;
+  reason: string;
+  approvedByEmail: string;
+  approvedAt: string; // ISO timestamp
+}
+
+export interface ReplacementLeaveLink {
+  id: string;
+  staffId: string;
+  holidayId: string;
+  holidayDate: string; // YYYY-MM-DD (rest-day PH date where earned)
+  takenDate?: string; // YYYY-MM-DD (date RL is taken)
+  notes?: string;
+}
+
+export interface DateScheduleOverride {
+  id: string;
+  staffId: string;
+  date: string; // YYYY-MM-DD
+  scheduledMinutes: number;
+  reason: string;
+  approvedByEmail: string;
+  approvedAt: string; // ISO timestamp
+}
+
+export interface ReportingPeriod {
+  mode: 'calendar_month' | 'custom';
+  label: string; // e.g. 'DEC26' or '2026-12'
+  periodKey: string; // e.g. '2026-12' or '2026-11-26_2026-12-25'
+  startDate: string; // YYYY-MM-DD inclusive
+  endDate: string; // YYYY-MM-DD inclusive
 }
 
 export type ActiveTab =
@@ -112,6 +257,7 @@ export interface AuthorizedUserEntry {
 
 export interface MonthDocData {
   monthKey: string;
+  // Keys inside each staff row are ISO dates (YYYY-MM-DD). Legacy day numbers ('1'..'31') are auto-migrated on load.
   schedules: Record<string, Record<string, ShiftCode | ''>>;
   staffMonthMeta: Record<string, StaffMonthMeta>;
   monthRemarks: string;
@@ -124,6 +270,11 @@ export interface WorkspaceConfigData {
   staff: StaffMember[];
   shiftConfigs: ShiftCodeConfig[];
   holidays: PublicHoliday[];
+  calculationSettings?: CalculationSettings;
+  calculationRuleHistory?: CalculationSettings[];
+  balancingPeriods?: BalancingPeriodException[];
+  replacementLeaveLinks?: ReplacementLeaveLink[];
+  dateScheduleOverrides?: DateScheduleOverride[];
   version: number;
   updatedByEmail: string;
   updatedByName: string;
@@ -148,4 +299,5 @@ export interface AppState {
   staffMonthMeta: Record<string, Record<string, StaffMonthMeta>>;
   monthRemarks: Record<string, string>;
   holidays: PublicHoliday[];
+  calculationSettings: CalculationSettings;
 }

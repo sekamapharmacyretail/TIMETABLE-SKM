@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { signInWithPopup, signOut, onAuthStateChanged, User } from 'firebase/auth';
 import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import {
@@ -27,23 +27,33 @@ import {
 } from './lib/firebase';
 import {
   bootstrapManagerWorkspaceIfNeeded,
+  flagMonthApprovedReportsNeedsReview,
   removeAuthorizedUser,
   resolveUserRole,
   saveMonthRemarksTransaction,
   saveShiftBatchTransaction,
   saveShiftCellTransaction,
-  saveStaffMetaTransaction,
+  saveStaffMetaPatchTransaction,
   saveWorkspaceConfigTransaction,
   TransactionConflictError,
   upsertAuthorizedUser,
+  WorkspaceConfigPatch,
 } from './lib/firestoreSync';
-import { createInitialAppState } from './data/sampleData';
+import {
+  createInitialAppState,
+  DEFAULT_CALCULATION_SETTINGS,
+} from './data/sampleData';
 import {
   ActiveTab,
   AuthorizedUserEntry,
+  BalancingPeriodException,
+  CalculationSettings,
   ConflictDetail,
+  DateScheduleOverride,
   MonthDocData,
   PublicHoliday,
+  ReplacementLeaveLink,
+  ReportingPeriod,
   ShiftCode,
   ShiftCodeConfig,
   StaffMember,
@@ -51,7 +61,13 @@ import {
   UserRole,
   WorkspaceConfigData,
 } from './types/timetable';
-import { formatSheetTabCode } from './utils/dateHelpers';
+import {
+  getMonthKeyFromIso,
+  getMonthKeysForRange,
+  makeCalendarMonthPeriod,
+  mergeMonthSchedulesByIso,
+  readScheduleCell,
+} from './utils/dateHelpers';
 import { TimetableView } from './components/TimetableView';
 import { ShiftCodesView } from './components/ShiftCodesView';
 import { ReportsView } from './components/ReportsView';
@@ -62,6 +78,53 @@ import { ConflictModal } from './components/ConflictModal';
 
 const FALLBACK_SAMPLE = createInitialAppState();
 
+function makeEmptyMonthDoc(monthKey: string): MonthDocData {
+  return {
+    monthKey,
+    schedules: {},
+    staffMonthMeta: {},
+    monthRemarks: '',
+    version: 0,
+    updatedByEmail: '',
+    updatedByName: '',
+  };
+}
+
+function parseWorkspaceConfigDoc(d: Record<string, unknown>): WorkspaceConfigData {
+  return {
+    staff: (d.staff ?? []) as StaffMember[],
+    shiftConfigs: (d.shiftConfigs ?? []) as ShiftCodeConfig[],
+    holidays: (d.holidays ?? []) as PublicHoliday[],
+    calculationSettings: (d.calculationSettings ??
+      DEFAULT_CALCULATION_SETTINGS) as CalculationSettings,
+    calculationRuleHistory: (d.calculationRuleHistory ??
+      []) as CalculationSettings[],
+    balancingPeriods: (d.balancingPeriods ?? []) as BalancingPeriodException[],
+    replacementLeaveLinks: (d.replacementLeaveLinks ??
+      []) as ReplacementLeaveLink[],
+    dateScheduleOverrides: (d.dateScheduleOverrides ??
+      []) as DateScheduleOverride[],
+    version: Number(d.version ?? 1),
+    updatedByEmail: String(d.updatedByEmail ?? ''),
+    updatedByName: String(d.updatedByName ?? ''),
+  };
+}
+
+function parseMonthDoc(
+  monthKey: string,
+  d: Record<string, unknown>
+): MonthDocData {
+  return {
+    monthKey: String(d.monthKey ?? monthKey),
+    schedules: (d.schedules ?? {}) as MonthDocData['schedules'],
+    staffMonthMeta: (d.staffMonthMeta ?? {}) as MonthDocData['staffMonthMeta'],
+    monthRemarks: String(d.monthRemarks ?? ''),
+    version: Number(d.version ?? 1),
+    updatedByEmail: String(d.updatedByEmail ?? ''),
+    updatedByName: String(d.updatedByName ?? ''),
+  };
+}
+
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
@@ -71,6 +134,9 @@ export default function App() {
   const [previewAsStaff, setPreviewAsStaff] = useState(false);
 
   const [selectedMonth, setSelectedMonth] = useState<string>('2026-11');
+  const [period, setPeriod] = useState<ReportingPeriod>(() =>
+    makeCalendarMonthPeriod('2026-11')
+  );
   const [activeTab, setActiveTab] = useState<ActiveTab>('timetable');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -79,22 +145,56 @@ export default function App() {
     staff: FALLBACK_SAMPLE.staff,
     shiftConfigs: FALLBACK_SAMPLE.shiftConfigs,
     holidays: FALLBACK_SAMPLE.holidays,
+    calculationSettings: DEFAULT_CALCULATION_SETTINGS,
+    calculationRuleHistory: [],
+    balancingPeriods: [],
+    replacementLeaveLinks: [],
+    dateScheduleOverrides: [],
     version: 0,
     updatedByEmail: '',
     updatedByName: '',
   });
-  const [monthData, setMonthData] = useState<MonthDocData>({
-    monthKey: '2026-11',
-    schedules: {},
-    staffMonthMeta: {},
-    monthRemarks: '',
-    version: 0,
-    updatedByEmail: '',
-    updatedByName: '',
-  });
+  const [monthDocsMap, setMonthDocsMap] = useState<
+    Record<string, MonthDocData>
+  >({});
   const [authorizedUsers, setAuthorizedUsers] = useState<AuthorizedUserEntry[]>(
     []
   );
+
+  // Sync only the month docs needed for the active period + Sun–Sat boundary weeks (typically 2-3 docs)
+  const neededMonthKeys = useMemo(() => {
+    const keys = new Set(
+      getMonthKeysForRange(period.startDate, period.endDate, true)
+    );
+    keys.add(selectedMonth);
+    return Array.from(keys).sort();
+  }, [period.startDate, period.endDate, selectedMonth]);
+  const neededMonthKeysKey = neededMonthKeys.join(',');
+
+  const activeMetaMonthKey =
+    period.mode === 'calendar_month' ? period.periodKey : selectedMonth;
+
+  const activeMonthData = useMemo(
+    () =>
+      monthDocsMap[activeMetaMonthKey] ?? makeEmptyMonthDoc(activeMetaMonthKey),
+    [monthDocsMap, activeMetaMonthKey]
+  );
+
+  const loadedMonthKeys = useMemo(
+    () => Object.keys(monthDocsMap),
+    [monthDocsMap]
+  );
+
+  const schedulesByStaffAndIso = useMemo(() => {
+    const rawMap: Record<
+      string,
+      Record<string, Record<string, ShiftCode | ''>>
+    > = {};
+    for (const [mk, md] of Object.entries(monthDocsMap)) {
+      rawMap[mk] = md.schedules;
+    }
+    return mergeMonthSchedulesByIso(rawMap);
+  }, [monthDocsMap]);
 
   // Sync & conflict state
   const [workspaceReady, setWorkspaceReady] = useState(false);
@@ -170,15 +270,9 @@ export default function App() {
       (snap) => {
         if (syncPausedRef.current) return;
         if (snap.exists()) {
-          const d = snap.data();
-          setConfigData({
-            staff: (d.staff ?? []) as StaffMember[],
-            shiftConfigs: (d.shiftConfigs ?? []) as ShiftCodeConfig[],
-            holidays: (d.holidays ?? []) as PublicHoliday[],
-            version: Number(d.version ?? 1),
-            updatedByEmail: String(d.updatedByEmail ?? ''),
-            updatedByName: String(d.updatedByName ?? ''),
-          });
+          setConfigData(
+            parseWorkspaceConfigDoc(snap.data() as Record<string, unknown>)
+          );
         }
       },
       (error) => {
@@ -193,53 +287,43 @@ export default function App() {
     return () => unsub();
   }, [user, serverRole, workspaceReady]);
 
-  // Efficient listener 2: months/{selectedMonth} (single document for active month only)
+  // Efficient listener 2: only the month docs overlapping the active period + boundary weeks (1-3 docs)
   useEffect(() => {
     if (!user || !serverRole || !workspaceReady) return;
-
-    const unsub = onSnapshot(
-      doc(db, 'months', selectedMonth),
-      (snap) => {
-        if (syncPausedRef.current) return;
-        if (snap.exists()) {
-          const d = snap.data();
-          setMonthData({
-            monthKey: String(d.monthKey ?? selectedMonth),
-            schedules: (d.schedules ?? {}) as MonthDocData['schedules'],
-            staffMonthMeta: (d.staffMonthMeta ??
-              {}) as MonthDocData['staffMonthMeta'],
-            monthRemarks: String(d.monthRemarks ?? ''),
-            version: Number(d.version ?? 1),
-            updatedByEmail: String(d.updatedByEmail ?? ''),
-            updatedByName: String(d.updatedByName ?? ''),
-          });
-        } else {
-          setMonthData({
-            monthKey: selectedMonth,
-            schedules: {},
-            staffMonthMeta: {},
-            monthRemarks: '',
-            version: 0,
-            updatedByEmail: '',
-            updatedByName: '',
-          });
+    const keys = neededMonthKeysKey ? neededMonthKeysKey.split(',') : [];
+    const unsubs = keys.map((monthKey) =>
+      onSnapshot(
+        doc(db, 'months', monthKey),
+        (snap) => {
+          if (syncPausedRef.current) return;
+          setMonthDocsMap((prev) => ({
+            ...prev,
+            [monthKey]: snap.exists()
+              ? parseMonthDoc(
+                  monthKey,
+                  snap.data() as Record<string, unknown>
+                )
+              : makeEmptyMonthDoc(monthKey),
+          }));
+        },
+        (error) => {
+          try {
+            handleFirestoreError(
+              error,
+              OperationType.GET,
+              `months/${monthKey}`
+            );
+          } catch (err) {
+            setFatalError(err as Error);
+          }
         }
-      },
-      (error) => {
-        try {
-          handleFirestoreError(
-            error,
-            OperationType.GET,
-            `months/${selectedMonth}`
-          );
-        } catch (err) {
-          setFatalError(err as Error);
-        }
-      }
+      )
     );
 
-    return () => unsub();
-  }, [user, serverRole, workspaceReady, selectedMonth]);
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [user, serverRole, workspaceReady, neededMonthKeysKey]);
 
   // Efficient listener 3 (Managers only): workspace/accessDirectory (single document)
   useEffect(() => {
@@ -273,34 +357,25 @@ export default function App() {
     setSyncPaused(false);
     syncPausedRef.current = false;
     try {
-      const [cfgSnap, mSnap] = await Promise.all([
+      const [cfgSnap, ...mSnaps] = await Promise.all([
         getDoc(doc(db, 'workspace', 'config')),
-        getDoc(doc(db, 'months', selectedMonth)),
+        ...neededMonthKeys.map((mk) => getDoc(doc(db, 'months', mk))),
       ]);
       if (cfgSnap.exists()) {
-        const d = cfgSnap.data();
-        setConfigData({
-          staff: (d.staff ?? []) as StaffMember[],
-          shiftConfigs: (d.shiftConfigs ?? []) as ShiftCodeConfig[],
-          holidays: (d.holidays ?? []) as PublicHoliday[],
-          version: Number(d.version ?? 1),
-          updatedByEmail: String(d.updatedByEmail ?? ''),
-          updatedByName: String(d.updatedByName ?? ''),
-        });
+        setConfigData(
+          parseWorkspaceConfigDoc(cfgSnap.data() as Record<string, unknown>)
+        );
       }
-      if (mSnap.exists()) {
-        const d = mSnap.data();
-        setMonthData({
-          monthKey: String(d.monthKey ?? selectedMonth),
-          schedules: (d.schedules ?? {}) as MonthDocData['schedules'],
-          staffMonthMeta: (d.staffMonthMeta ??
-            {}) as MonthDocData['staffMonthMeta'],
-          monthRemarks: String(d.monthRemarks ?? ''),
-          version: Number(d.version ?? 1),
-          updatedByEmail: String(d.updatedByEmail ?? ''),
-          updatedByName: String(d.updatedByName ?? ''),
+      setMonthDocsMap((prev) => {
+        const next = { ...prev };
+        neededMonthKeys.forEach((mk, idx) => {
+          const snap = mSnaps[idx];
+          next[mk] = snap.exists()
+            ? parseMonthDoc(mk, snap.data() as Record<string, unknown>)
+            : makeEmptyMonthDoc(mk);
         });
-      }
+        return next;
+      });
     } catch (err) {
       setFatalError(err as Error);
     }
@@ -339,29 +414,42 @@ export default function App() {
 
   const handleAssignShift = async (
     staffId: string,
-    dayStr: string,
+    dateIso: string,
     newCode: ShiftCode | ''
   ) => {
     if (!user || serverRole !== 'manager') return;
-    const localExpectedValue = monthData.schedules[staffId]?.[dayStr] ?? '';
+    const monthKey = getMonthKeyFromIso(dateIso);
+    const targetDoc = monthDocsMap[monthKey] ?? makeEmptyMonthDoc(monthKey);
+    const localExpectedValue = readScheduleCell(
+      targetDoc.schedules[staffId],
+      dateIso
+    );
     const staffMember = configData.staff.find((s) => s.id === staffId);
-    const label = `${staffMember?.nickName ?? staffId} · Day ${dayStr} (${formatSheetTabCode(selectedMonth)})`;
+    const label = `${staffMember?.nickName ?? staffId} · ${dateIso}`;
     setSyncNotice(null);
 
     try {
       const result = await saveShiftCellTransaction({
-        monthKey: selectedMonth,
+        monthKey,
         staffId,
-        dayStr,
+        dayStr: dateIso,
         newCode,
         localExpectedValue,
-        expectedVersion: monthData.version,
+        expectedVersion: targetDoc.version,
         user,
       });
 
       if (result.mergedFromOtherPc) {
         setSyncNotice(
-          `Saved ${label}. Safely merged with recent edits from ${result.mergedByEmail} (v${result.newVersion}).`
+          `Saved ${label}. Safely merged with recent edits from ${result.mergedByEmail} (v${result.newVersion}).${
+            result.flaggedForReviewCount > 0
+              ? ' Approved report marked Needs Review (snapshot preserved).'
+              : ''
+          }`
+        );
+      } else if (result.flaggedForReviewCount > 0) {
+        setSyncNotice(
+          `Saved ${label}. Approved report marked Needs Review while preserving its frozen snapshot.`
         );
       }
       if (syncPaused) {
@@ -371,7 +459,7 @@ export default function App() {
       if (err instanceof TransactionConflictError) {
         setConflict({
           kind: 'shift',
-          monthKey: selectedMonth,
+          monthKey,
           title: label,
           yourValue: err.yourValue,
           serverValue: err.serverValue,
@@ -379,9 +467,9 @@ export default function App() {
           updatedByEmail: err.updatedByEmail,
           retryForce: async () => {
             await saveShiftCellTransaction({
-              monthKey: selectedMonth,
+              monthKey,
               staffId,
-              dayStr,
+              dayStr: dateIso,
               newCode,
               localExpectedValue,
               expectedVersion: err.serverVersion,
@@ -398,100 +486,125 @@ export default function App() {
   };
 
   const handleBatchAssignShifts = async (
-    updates: { staffId: string; dayStr: string; newCode: ShiftCode | '' }[],
+    updates: { staffId: string; dateIso: string; newCode: ShiftCode | '' }[],
     label: string
   ) => {
     if (!user || serverRole !== 'manager' || updates.length === 0) return;
 
-    const patches = updates
-      .map((u) => ({
-        staffId: u.staffId,
-        dayStr: u.dayStr,
-        newCode: u.newCode,
-        localExpectedValue: monthData.schedules[u.staffId]?.[u.dayStr] ?? '',
-      }))
-      .filter((p) => p.newCode !== p.localExpectedValue);
+    // Group updates by YYYY-MM so cross-month custom-period pastes run 1 transaction per month doc
+    const byMonth = new Map<
+      string,
+      {
+        staffId: string;
+        dayStr: string;
+        newCode: ShiftCode | '';
+        localExpectedValue: ShiftCode | '';
+      }[]
+    >();
 
-    if (patches.length === 0) {
+    for (const u of updates) {
+      const monthKey = getMonthKeyFromIso(u.dateIso);
+      const targetDoc = monthDocsMap[monthKey] ?? makeEmptyMonthDoc(monthKey);
+      const localExpectedValue = readScheduleCell(
+        targetDoc.schedules[u.staffId],
+        u.dateIso
+      );
+      if (u.newCode === localExpectedValue) continue;
+      const list = byMonth.get(monthKey) ?? [];
+      list.push({
+        staffId: u.staffId,
+        dayStr: u.dateIso,
+        newCode: u.newCode,
+        localExpectedValue,
+      });
+      byMonth.set(monthKey, list);
+    }
+
+    if (byMonth.size === 0) {
       setSyncNotice('All target cells already contain those shift codes.');
       return;
     }
 
     setSyncNotice(null);
+    let totalPatched = 0;
+    let totalFlagged = 0;
+    let mergedAny = false;
+    let lastMergedBy = '';
 
-    try {
-      const result = await saveShiftBatchTransaction({
-        monthKey: selectedMonth,
-        patches,
-        expectedVersion: monthData.version,
-        user,
-      });
-
-      if (result.mergedFromOtherPc) {
-        setSyncNotice(
-          `${label} (${patches.length} cell${patches.length === 1 ? '' : 's'}). Safely merged with recent edits from ${result.mergedByEmail} (v${result.newVersion}).`
-        );
-      } else {
-        setSyncNotice(
-          `${label}: updated ${patches.length} cell${patches.length === 1 ? '' : 's'} (v${result.newVersion}).`
-        );
-      }
-      if (syncPaused) {
-        await refreshLatestFromServer();
-      }
-    } catch (err) {
-      if (err instanceof TransactionConflictError) {
-        setConflict({
-          kind: 'shift',
-          monthKey: selectedMonth,
-          title: `${label} (${patches.length} cells)`,
-          yourValue: err.yourValue,
-          serverValue: err.serverValue,
-          serverVersion: err.serverVersion,
-          updatedByEmail: err.updatedByEmail,
-          retryForce: async () => {
-            await saveShiftBatchTransaction({
-              monthKey: selectedMonth,
-              patches,
-              expectedVersion: err.serverVersion,
-              user,
-              forceOverwrite: true,
-            });
-            await refreshLatestFromServer();
-          },
+    for (const [monthKey, patches] of byMonth.entries()) {
+      const targetDoc = monthDocsMap[monthKey] ?? makeEmptyMonthDoc(monthKey);
+      try {
+        const result = await saveShiftBatchTransaction({
+          monthKey,
+          patches,
+          expectedVersion: targetDoc.version,
+          user,
         });
-      } else {
-        setFatalError(err as Error);
+        totalPatched += patches.length;
+        totalFlagged += result.flaggedForReviewCount;
+        if (result.mergedFromOtherPc) {
+          mergedAny = true;
+          lastMergedBy = result.mergedByEmail ?? 'another PC';
+        }
+      } catch (err) {
+        if (err instanceof TransactionConflictError) {
+          setConflict({
+            kind: 'shift',
+            monthKey,
+            title: `${label} (${patches.length} cells in ${monthKey})`,
+            yourValue: err.yourValue,
+            serverValue: err.serverValue,
+            serverVersion: err.serverVersion,
+            updatedByEmail: err.updatedByEmail,
+            retryForce: async () => {
+              await saveShiftBatchTransaction({
+                monthKey,
+                patches,
+                expectedVersion: err.serverVersion,
+                user,
+                forceOverwrite: true,
+              });
+              await refreshLatestFromServer();
+            },
+          });
+          return;
+        } else {
+          setFatalError(err as Error);
+          return;
+        }
       }
+    }
+
+    setSyncNotice(
+      `${label}: updated ${totalPatched} cell${totalPatched === 1 ? '' : 's'}${
+        mergedAny ? ` · merged with ${lastMergedBy}` : ''
+      }${
+        totalFlagged > 0
+          ? ` · ${totalFlagged} approved report(s) marked Needs Review`
+          : ''
+      }.`
+    );
+
+    if (syncPaused) {
+      await refreshLatestFromServer();
     }
   };
 
-  const handleUpdateStaffMeta = async (
+  const handleUpdateStaffMetaPatch = async (
     staffId: string,
     patch: Partial<StaffMonthMeta>
   ) => {
     if (!user || serverRole !== 'manager') return;
-    const field: 'approval' | 'remarks' =
-      patch.approval !== undefined ? 'approval' : 'remarks';
-    const newValue =
-      field === 'approval' ? patch.approval! : (patch.remarks ?? '');
-    const currentMeta = monthData.staffMonthMeta[staffId] ?? {
-      approval: 'Pending' as const,
-      remarks: '',
-    };
-    const localExpectedValue = currentMeta[field];
     const staffMember = configData.staff.find((s) => s.id === staffId);
-    const label = `${staffMember?.nickName ?? staffId} · ${field}`;
+    const label = `${staffMember?.nickName ?? staffId} (${activeMetaMonthKey})`;
     setSyncNotice(null);
 
     try {
-      const result = await saveStaffMetaTransaction({
-        monthKey: selectedMonth,
+      const result = await saveStaffMetaPatchTransaction({
+        monthKey: activeMetaMonthKey,
         staffId,
-        field,
-        newValue,
-        localExpectedValue,
-        expectedVersion: monthData.version,
+        patch,
+        expectedVersion: activeMonthData.version,
         user,
       });
       if (result.mergedFromOtherPc) {
@@ -505,20 +618,18 @@ export default function App() {
     } catch (err) {
       if (err instanceof TransactionConflictError) {
         setConflict({
-          kind: field === 'approval' ? 'staffApproval' : 'staffRemarks',
-          monthKey: selectedMonth,
+          kind: patch.approval !== undefined ? 'staffApproval' : 'staffRemarks',
+          monthKey: activeMetaMonthKey,
           title: label,
           yourValue: err.yourValue,
           serverValue: err.serverValue,
           serverVersion: err.serverVersion,
           updatedByEmail: err.updatedByEmail,
           retryForce: async () => {
-            await saveStaffMetaTransaction({
-              monthKey: selectedMonth,
+            await saveStaffMetaPatchTransaction({
+              monthKey: activeMetaMonthKey,
               staffId,
-              field,
-              newValue,
-              localExpectedValue,
+              patch,
               expectedVersion: err.serverVersion,
               user,
               forceOverwrite: true,
@@ -534,15 +645,15 @@ export default function App() {
 
   const handleUpdateMonthRemarks = async (newRemarks: string) => {
     if (!user || serverRole !== 'manager') return;
-    const localExpectedRemarks = monthData.monthRemarks;
+    const localExpectedRemarks = activeMonthData.monthRemarks;
     setSyncNotice(null);
 
     try {
       const result = await saveMonthRemarksTransaction({
-        monthKey: selectedMonth,
+        monthKey: activeMetaMonthKey,
         newRemarks,
         localExpectedRemarks,
-        expectedVersion: monthData.version,
+        expectedVersion: activeMonthData.version,
         user,
       });
       if (result.mergedFromOtherPc) {
@@ -557,15 +668,15 @@ export default function App() {
       if (err instanceof TransactionConflictError) {
         setConflict({
           kind: 'monthRemarks',
-          monthKey: selectedMonth,
-          title: `Monthly Remarks (${formatSheetTabCode(selectedMonth)})`,
+          monthKey: activeMetaMonthKey,
+          title: `Monthly Remarks (${activeMetaMonthKey})`,
           yourValue: err.yourValue,
           serverValue: err.serverValue,
           serverVersion: err.serverVersion,
           updatedByEmail: err.updatedByEmail,
           retryForce: async () => {
             await saveMonthRemarksTransaction({
-              monthKey: selectedMonth,
+              monthKey: activeMetaMonthKey,
               newRemarks,
               localExpectedRemarks,
               expectedVersion: err.serverVersion,
@@ -581,13 +692,33 @@ export default function App() {
     }
   };
 
+  const flagLoadedApprovedMonths = async (reason: string) => {
+    if (!user) return;
+    let totalFlagged = 0;
+    for (const mk of neededMonthKeys) {
+      const md = monthDocsMap[mk];
+      if (!md) continue;
+      const hasApproved = Object.values(md.staffMonthMeta ?? {}).some(
+        (m) => m?.approval === 'Approved'
+      );
+      if (!hasApproved) continue;
+      totalFlagged += await flagMonthApprovedReportsNeedsReview({
+        monthKey: mk,
+        reason,
+        user,
+      });
+    }
+    if (totalFlagged > 0) {
+      setSyncNotice(
+        `Saved ${reason}. Marked ${totalFlagged} previously approved row(s) as Needs Review (frozen snapshots preserved).`
+      );
+    }
+  };
+
   const saveConfigPatch = async (
-    patch: Partial<{
-      staff: StaffMember[];
-      shiftConfigs: ShiftCodeConfig[];
-      holidays: PublicHoliday[];
-    }>,
-    title: string
+    patch: WorkspaceConfigPatch,
+    title: string,
+    reviewReason?: string
   ) => {
     if (!user || serverRole !== 'manager') return;
     setSyncNotice(null);
@@ -597,11 +728,14 @@ export default function App() {
         expectedVersion: configData.version,
         user,
       });
+      if (reviewReason) {
+        await flagLoadedApprovedMonths(reviewReason);
+      }
     } catch (err) {
       if (err instanceof TransactionConflictError) {
         setConflict({
           kind: 'config',
-          monthKey: selectedMonth,
+          monthKey: activeMetaMonthKey,
           title,
           yourValue: err.yourValue,
           serverValue: err.serverValue,
@@ -614,6 +748,9 @@ export default function App() {
               user,
               forceOverwrite: true,
             });
+            if (reviewReason) {
+              await flagLoadedApprovedMonths(reviewReason);
+            }
             await refreshLatestFromServer();
           },
         });
@@ -630,7 +767,19 @@ export default function App() {
     const nextConfigs = configData.shiftConfigs.map((cfg) =>
       cfg.code === code ? { ...cfg, ...patch } : cfg
     );
-    saveConfigPatch({ shiftConfigs: nextConfigs }, `Shift Code ${code}`);
+    saveConfigPatch(
+      { shiftConfigs: nextConfigs },
+      `Shift Code ${code}`,
+      `Shift code ${code} updated`
+    );
+  };
+
+  const handleBulkUpdateShiftConfigs = (nextConfigs: ShiftCodeConfig[]) => {
+    saveConfigPatch(
+      { shiftConfigs: nextConfigs },
+      'Shift Codes (RMS Defaults)',
+      'Shift code categories updated'
+    );
   };
 
   const handleAddStaff = (member: Omit<StaffMember, 'id'>) => {
@@ -645,26 +794,79 @@ export default function App() {
     const nextStaff = configData.staff.map((s) =>
       s.id === id ? { ...s, ...patch } : s
     );
-    saveConfigPatch({ staff: nextStaff }, 'Staff List');
+    saveConfigPatch(
+      { staff: nextStaff },
+      'Staff List',
+      'Staff schedule/employment settings updated'
+    );
   };
 
-  const handleAddHoliday = (date: string, name: string) => {
+  const handleAddHoliday = (
+    date: string,
+    name: string,
+    outletRegion?: string,
+    actualDate?: string
+  ) => {
     const newHoliday: PublicHoliday = {
       id: `ph-${Date.now()}`,
       date,
       name,
+      outletRegion: outletRegion?.trim() || 'All',
+      ...(actualDate?.trim() ? { actualDate: actualDate.trim() } : {}),
       isSamplePlaceholder: false,
     };
     saveConfigPatch(
       { holidays: [...configData.holidays, newHoliday] },
-      'Public Holidays'
+      'Public Holidays',
+      `Public holiday added (${date})`
     );
   };
 
   const handleRemoveHoliday = (id: string) => {
     saveConfigPatch(
       { holidays: configData.holidays.filter((h) => h.id !== id) },
-      'Public Holidays'
+      'Public Holidays',
+      'Public holiday removed'
+    );
+  };
+
+  const handleSaveCalculationSettings = (next: CalculationSettings) => {
+    const existingHistory = configData.calculationRuleHistory ?? [];
+    const nextHistory = [
+      ...existingHistory.filter((h) => h.effectiveFrom !== next.effectiveFrom),
+      next,
+    ].slice(-30);
+    saveConfigPatch(
+      {
+        calculationSettings: next,
+        calculationRuleHistory: nextHistory,
+      },
+      'Calculation Settings',
+      `Calculation rules updated (effective ${next.effectiveFrom})`
+    );
+  };
+
+  const handleSaveBalancingPeriods = (next: BalancingPeriodException[]) => {
+    saveConfigPatch(
+      { balancingPeriods: next },
+      'Balancing Periods',
+      'Approved balancing periods updated'
+    );
+  };
+
+  const handleSaveReplacementLeaveLinks = (next: ReplacementLeaveLink[]) => {
+    saveConfigPatch(
+      { replacementLeaveLinks: next },
+      'Replacement Leave Links',
+      'Replacement leave links updated'
+    );
+  };
+
+  const handleSaveDateScheduleOverrides = (next: DateScheduleOverride[]) => {
+    saveConfigPatch(
+      { dateScheduleOverrides: next },
+      'Date Schedule Overrides',
+      'Date-specific schedule overrides updated'
     );
   };
 
@@ -910,7 +1112,7 @@ export default function App() {
               </span>
               {activeNavLabel}{' '}
               <span className="font-mono text-xs text-teal-700">
-                · {formatSheetTabCode(selectedMonth)}
+                · {period.label}
               </span>
             </div>
           </div>
@@ -968,20 +1170,31 @@ export default function App() {
             <TimetableView
               selectedMonth={selectedMonth}
               onSelectMonth={setSelectedMonth}
+              period={period}
+              onChangePeriod={setPeriod}
               staff={configData.staff}
               shiftConfigs={configData.shiftConfigs}
-              monthSchedule={monthData.schedules}
-              staffMonthMeta={monthData.staffMonthMeta}
-              monthRemarks={monthData.monthRemarks}
+              schedulesByStaffAndIso={schedulesByStaffAndIso}
+              loadedMonthKeys={loadedMonthKeys}
+              staffMonthMeta={activeMonthData.staffMonthMeta}
+              monthRemarks={activeMonthData.monthRemarks}
               holidays={configData.holidays}
+              calculationSettings={
+                configData.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS
+              }
+              balancingPeriods={configData.balancingPeriods ?? []}
+              replacementLeaveLinks={configData.replacementLeaveLinks ?? []}
+              dateScheduleOverrides={configData.dateScheduleOverrides ?? []}
+              configVersion={configData.version}
+              currentUserEmail={user.email ?? ''}
               role={effectiveRole}
               onAssignShift={handleAssignShift}
               onBatchAssignShifts={handleBatchAssignShifts}
-              onUpdateStaffMeta={handleUpdateStaffMeta}
+              onUpdateStaffMetaPatch={handleUpdateStaffMetaPatch}
               onUpdateMonthRemarks={handleUpdateMonthRemarks}
               onNavigateTab={(tab) => setActiveTab(tab)}
-              syncVersion={monthData.version}
-              lastUpdatedBy={monthData.updatedByEmail}
+              syncVersion={activeMonthData.version}
+              lastUpdatedBy={activeMonthData.updatedByEmail}
               syncPaused={syncPaused}
               onToggleSyncPaused={handleToggleSyncPaused}
               syncNotice={syncNotice}
@@ -993,6 +1206,7 @@ export default function App() {
               shiftConfigs={configData.shiftConfigs}
               role={effectiveRole}
               onUpdateShiftConfig={handleUpdateShiftConfig}
+              onBulkUpdateShiftConfigs={handleBulkUpdateShiftConfigs}
             />
           )}
 
@@ -1000,13 +1214,28 @@ export default function App() {
             <ReportsView
               selectedMonth={selectedMonth}
               onSelectMonth={setSelectedMonth}
+              period={period}
+              onChangePeriod={setPeriod}
               staff={configData.staff}
               shiftConfigs={configData.shiftConfigs}
-              monthSchedule={monthData.schedules}
-              staffMonthMeta={monthData.staffMonthMeta}
+              schedulesByStaffAndIso={schedulesByStaffAndIso}
+              loadedMonthKeys={loadedMonthKeys}
+              staffMonthMeta={activeMonthData.staffMonthMeta}
               holidays={configData.holidays}
+              calculationSettings={
+                configData.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS
+              }
+              balancingPeriods={configData.balancingPeriods ?? []}
+              replacementLeaveLinks={configData.replacementLeaveLinks ?? []}
+              dateScheduleOverrides={configData.dateScheduleOverrides ?? []}
+              configVersion={configData.version}
+              currentUserEmail={user.email ?? ''}
               role={effectiveRole}
-              onUpdateStaffMeta={handleUpdateStaffMeta}
+              onUpdateStaffMetaPatch={handleUpdateStaffMetaPatch}
+              onSaveCalculationSettings={handleSaveCalculationSettings}
+              onSaveBalancingPeriods={handleSaveBalancingPeriods}
+              onSaveReplacementLeaveLinks={handleSaveReplacementLeaveLinks}
+              onSaveDateScheduleOverrides={handleSaveDateScheduleOverrides}
             />
           )}
 
@@ -1022,6 +1251,9 @@ export default function App() {
           {activeTab === 'holidays' && (
             <HolidaysView
               holidays={configData.holidays}
+              calculationSettings={
+                configData.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS
+              }
               role={effectiveRole}
               onAddHoliday={handleAddHoliday}
               onRemoveHoliday={handleRemoveHoliday}

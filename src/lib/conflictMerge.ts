@@ -1,13 +1,15 @@
 import { ShiftCode } from '../types/timetable';
+import { normalizeMonthSchedulesToIso, readScheduleCell } from '../utils/dateHelpers';
 
 export interface ShiftCellPatch {
   staffId: string;
-  dayStr: string;
+  dayStr: string; // Full ISO date YYYY-MM-DD (legacy day numbers also accepted)
   newCode: ShiftCode | '';
   localExpectedValue: ShiftCode | '';
 }
 
 export interface ShiftCellMergeParams {
+  monthKey?: string;
   serverSchedules: Record<string, Record<string, ShiftCode | ''>>;
   serverVersion: number;
   updatedByEmail: string;
@@ -20,6 +22,7 @@ export interface ShiftCellMergeParams {
 }
 
 export interface ShiftBatchMergeParams {
+  monthKey?: string;
   serverSchedules: Record<string, Record<string, ShiftCode | ''>>;
   serverVersion: number;
   updatedByEmail: string;
@@ -35,6 +38,7 @@ export type ShiftCellMergeResult =
       nextVersion: number;
       mergedFromOtherPc: boolean;
       mergedByEmail?: string;
+      affectedStaffIds: string[];
     }
   | {
       status: 'conflict';
@@ -45,10 +49,21 @@ export type ShiftCellMergeResult =
       conflictCount: number;
     };
 
+function resolveTargetKey(monthKey: string | undefined, dayStr: string): string {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dayStr)) {
+    return dayStr;
+  }
+  if (monthKey && /^\d{1,2}$/.test(dayStr)) {
+    return `${monthKey}-${String(Number(dayStr)).padStart(2, '0')}`;
+  }
+  return dayStr;
+}
+
 export function resolveShiftBatchUpdate(
   params: ShiftBatchMergeParams
 ): ShiftCellMergeResult {
   const {
+    monthKey,
     serverSchedules,
     serverVersion,
     updatedByEmail,
@@ -68,11 +83,15 @@ export function resolveShiftBatchUpdate(
 
   if (!forceOverwrite && expectedVersion > 0 && serverVersion !== expectedVersion) {
     for (const patch of patches) {
-      const serverCellVal = serverSchedules[patch.staffId]?.[patch.dayStr] ?? '';
+      const targetKey = resolveTargetKey(monthKey, patch.dayStr);
+      const serverCellVal = /^\d{4}-\d{2}-\d{2}$/.test(targetKey)
+        ? readScheduleCell(serverSchedules[patch.staffId], targetKey)
+        : (serverSchedules[patch.staffId]?.[targetKey] ?? '');
+
       if (serverCellVal !== patch.localExpectedValue) {
         conflicts.push({
           staffId: patch.staffId,
-          dayStr: patch.dayStr,
+          dayStr: targetKey,
           yourValue: patch.newCode || '(Empty)',
           serverValue: serverCellVal || '(Empty)',
         });
@@ -100,16 +119,30 @@ export function resolveShiftBatchUpdate(
     mergedFromOtherPc = true;
   }
 
-  // Clone only affected staff rows
+  // Normalize affected rows to full ISO dates when monthKey is provided
   const nextSchedules: Record<string, Record<string, ShiftCode | ''>> = {
     ...serverSchedules,
   };
+  const affectedSet = new Set<string>();
 
   for (const patch of patches) {
-    nextSchedules[patch.staffId] = {
-      ...(nextSchedules[patch.staffId] ?? {}),
-      [patch.dayStr]: patch.newCode,
-    };
+    affectedSet.add(patch.staffId);
+  }
+
+  for (const staffId of affectedSet) {
+    if (monthKey && nextSchedules[staffId]) {
+      const { normalized } = normalizeMonthSchedulesToIso(monthKey, {
+        [staffId]: nextSchedules[staffId],
+      });
+      nextSchedules[staffId] = { ...normalized[staffId] };
+    } else {
+      nextSchedules[staffId] = { ...(nextSchedules[staffId] ?? {}) };
+    }
+  }
+
+  for (const patch of patches) {
+    const targetKey = resolveTargetKey(monthKey, patch.dayStr);
+    nextSchedules[patch.staffId][targetKey] = patch.newCode;
   }
 
   return {
@@ -118,6 +151,7 @@ export function resolveShiftBatchUpdate(
     nextVersion: serverVersion + 1,
     mergedFromOtherPc,
     mergedByEmail: mergedFromOtherPc ? updatedByEmail : undefined,
+    affectedStaffIds: Array.from(affectedSet),
   };
 }
 
@@ -125,6 +159,7 @@ export function resolveShiftCellUpdate(
   params: ShiftCellMergeParams
 ): ShiftCellMergeResult {
   return resolveShiftBatchUpdate({
+    monthKey: params.monthKey,
     serverSchedules: params.serverSchedules,
     serverVersion: params.serverVersion,
     updatedByEmail: params.updatedByEmail,

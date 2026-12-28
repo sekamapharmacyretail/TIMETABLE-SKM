@@ -87,20 +87,40 @@
     },
     "WorkspaceConfig": {
       "title": "WorkspaceConfig",
-      "description": "Shared workspace configuration containing fictional sample staff, 29 shift-code configurations, and public holidays.",
+      "description": "Shared workspace configuration containing staff templates, 29 shift-code configurations with RMS categories, public holidays, calculation rules, effective-dated rule history, balancing periods, replacement leave links, and date-specific schedule overrides.",
       "type": "object",
       "properties": {
         "staff": {
           "type": "array",
-          "description": "Bounded list (max 60) of non-sensitive staff roster records."
+          "description": "Bounded list (max 60) of staff records including employment dates and effective-dated Sun-Sat templates."
         },
         "shiftConfigs": {
           "type": "array",
-          "description": "Bounded list (max 40) of shift-code definitions."
+          "description": "Bounded list (max 40) of shift-code definitions with calculation category and integer-minute hours."
         },
         "holidays": {
           "type": "array",
-          "description": "Bounded list (max 100) of public holiday records."
+          "description": "Bounded list (max 100) of public holiday records with outlet/region and optional observed date."
+        },
+        "calculationSettings": {
+          "type": "object",
+          "description": "Active RMS calculation settings (reference hours method, leave source, OT multipliers, PH threshold, monetary estimate toggle)."
+        },
+        "calculationRuleHistory": {
+          "type": "array",
+          "description": "Bounded list (max 30) of effective-dated historical calculation settings."
+        },
+        "balancingPeriods": {
+          "type": "array",
+          "description": "Bounded list (max 50) of manager-approved multi-week OT balancing exceptions."
+        },
+        "replacementLeaveLinks": {
+          "type": "array",
+          "description": "Bounded list (max 200) linking RL usage dates to earned rest-day PH holiday IDs."
+        },
+        "dateScheduleOverrides": {
+          "type": "array",
+          "description": "Bounded list (max 200) of approved date-specific schedule overrides."
         },
         "version": {
           "type": "number"
@@ -135,7 +155,7 @@
     },
     "MonthTimetable": {
       "title": "MonthTimetable",
-      "description": "Single-document monthly timetable storing shift assignments, staff approval/remarks metadata, monthly notes, and optimistic concurrency version.",
+      "description": "Single-document monthly timetable storing ISO-date shift assignments, staff approval/remarks/lateness/override/frozen-snapshot metadata, monthly notes, and optimistic concurrency version.",
       "type": "object",
       "properties": {
         "monthKey": {
@@ -145,11 +165,11 @@
         },
         "schedules": {
           "type": "object",
-          "description": "Nested map of staffId -> dayNumberString -> ShiftCode."
+          "description": "Nested map of staffId -> ISO date (YYYY-MM-DD, legacy day numbers auto-migrated) -> ShiftCode."
         },
         "staffMonthMeta": {
           "type": "object",
-          "description": "Map of staffId -> { approval, remarks }."
+          "description": "Map of staffId -> { approval, remarks, latenessMinutes, referenceOverride, approvedSnapshot, needsReviewReason }."
         },
         "monthRemarks": {
           "type": "string",
@@ -199,11 +219,11 @@
     },
     "/workspace/config": {
       "schema": "WorkspaceConfig",
-      "description": "Shared fictional staff, shift codes, and public holidays."
+      "description": "Shared staff, shift codes, holidays, RMS calculation rules, balancing periods, RL links, and date overrides."
     },
     "/months/{monthId}": {
       "schema": "MonthTimetable",
-      "description": "Monthly timetable document (e.g., 2026-11) with optimistic concurrency version."
+      "description": "Monthly timetable document (e.g., 2026-11) keyed by ISO dates with optimistic concurrency version and frozen approval snapshots."
     }
   }
 }

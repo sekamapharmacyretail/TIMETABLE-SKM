@@ -119,6 +119,55 @@ service cloud.firestore {
         data.updatedByEmail is string && data.updatedByEmail.size() >= 3 && data.updatedByEmail.size() <= 160;
     }
 
+    function isValidCalculationSettings(settings) {
+      return settings is map &&
+        settings.keys().hasAll([
+          'effectiveFrom',
+          'referenceHoursMethod',
+          'leaveCreditSource',
+          'normalOtMultiplier',
+          'phWorkThresholdMinutes',
+          'phMultiplierWithin',
+          'phMultiplierAbove',
+          'leaveOtTreatment',
+          'monetaryEstimatesEnabled',
+          'hourlyRateDivisorDays',
+          'hourlyRateDivisorHours',
+          'defaultOutletRegion',
+          'deductLatenessAutomatically'
+        ]) &&
+        settings.keys().hasOnly([
+          'effectiveFrom',
+          'referenceHoursMethod',
+          'leaveCreditSource',
+          'normalOtMultiplier',
+          'phWorkThresholdMinutes',
+          'phMultiplierWithin',
+          'phMultiplierAbove',
+          'leaveOtTreatment',
+          'monetaryEstimatesEnabled',
+          'hourlyRateDivisorDays',
+          'hourlyRateDivisorHours',
+          'defaultOutletRegion',
+          'deductLatenessAutomatically'
+        ]) &&
+        settings.effectiveFrom is string &&
+        settings.effectiveFrom.size() == 10 &&
+        settings.effectiveFrom.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        settings.referenceHoursMethod in ['weekday_template', 'average_calendar'] &&
+        settings.leaveCreditSource in ['code_hours', 'scheduled_hours'] &&
+        settings.normalOtMultiplier is number && settings.normalOtMultiplier >= 0 && settings.normalOtMultiplier <= 10 &&
+        settings.phWorkThresholdMinutes is int && settings.phWorkThresholdMinutes >= 0 && settings.phWorkThresholdMinutes <= 1440 &&
+        settings.phMultiplierWithin is number && settings.phMultiplierWithin >= 0 && settings.phMultiplierWithin <= 10 &&
+        settings.phMultiplierAbove is number && settings.phMultiplierAbove >= 0 && settings.phMultiplierAbove <= 10 &&
+        settings.leaveOtTreatment in ['reduces_requirement', 'full_target_worked_only'] &&
+        settings.monetaryEstimatesEnabled is bool &&
+        settings.hourlyRateDivisorDays is number && settings.hourlyRateDivisorDays > 0 && settings.hourlyRateDivisorDays <= 366 &&
+        settings.hourlyRateDivisorHours is number && settings.hourlyRateDivisorHours > 0 && settings.hourlyRateDivisorHours <= 24 &&
+        settings.defaultOutletRegion is string && settings.defaultOutletRegion.size() >= 1 && settings.defaultOutletRegion.size() <= 60 &&
+        settings.deductLatenessAutomatically is bool;
+    }
+
     function isValidWorkspaceConfig(data) {
       return data.keys().hasAll([
           'staff',
@@ -134,6 +183,11 @@ service cloud.firestore {
           'staff',
           'shiftConfigs',
           'holidays',
+          'calculationSettings',
+          'calculationRuleHistory',
+          'balancingPeriods',
+          'replacementLeaveLinks',
+          'dateScheduleOverrides',
           'version',
           'updatedAt',
           'updatedByUid',
@@ -154,6 +208,36 @@ service cloud.firestore {
         (data.holidays.size() == 0 || (
           data.holidays[0] is map &&
           data.holidays[0].keys().hasAll(['id', 'date', 'name'])
+        )) &&
+        (!('calculationSettings' in data) || isValidCalculationSettings(data.calculationSettings)) &&
+        (!('calculationRuleHistory' in data) || (
+          data.calculationRuleHistory is list &&
+          data.calculationRuleHistory.size() <= 30 &&
+          (data.calculationRuleHistory.size() == 0 || isValidCalculationSettings(data.calculationRuleHistory[0]))
+        )) &&
+        (!('balancingPeriods' in data) || (
+          data.balancingPeriods is list &&
+          data.balancingPeriods.size() <= 50 &&
+          (data.balancingPeriods.size() == 0 || (
+            data.balancingPeriods[0] is map &&
+            data.balancingPeriods[0].keys().hasAll(['id', 'startDate', 'endDate', 'staffIds', 'combinedReferenceMinutes', 'reason', 'approvedByEmail', 'approvedAt'])
+          ))
+        )) &&
+        (!('replacementLeaveLinks' in data) || (
+          data.replacementLeaveLinks is list &&
+          data.replacementLeaveLinks.size() <= 200 &&
+          (data.replacementLeaveLinks.size() == 0 || (
+            data.replacementLeaveLinks[0] is map &&
+            data.replacementLeaveLinks[0].keys().hasAll(['id', 'staffId', 'holidayId', 'holidayDate'])
+          ))
+        )) &&
+        (!('dateScheduleOverrides' in data) || (
+          data.dateScheduleOverrides is list &&
+          data.dateScheduleOverrides.size() <= 200 &&
+          (data.dateScheduleOverrides.size() == 0 || (
+            data.dateScheduleOverrides[0] is map &&
+            data.dateScheduleOverrides[0].keys().hasAll(['id', 'staffId', 'date', 'scheduledMinutes', 'reason', 'approvedByEmail', 'approvedAt'])
+          ))
         )) &&
         data.version is int && data.version >= 1 &&
         data.updatedAt is timestamp &&
@@ -267,7 +351,7 @@ service cloud.firestore {
         ]);
     }
 
-    // Shared workspace configuration (fictional staff, 29 shift codes, holidays)
+    // Shared workspace configuration (staff, 29 shift codes, holidays, RMS calculation rules & exceptions)
     match /workspace/config {
       allow get: if isApprovedUser();
 
@@ -286,6 +370,11 @@ service cloud.firestore {
           'staff',
           'shiftConfigs',
           'holidays',
+          'calculationSettings',
+          'calculationRuleHistory',
+          'balancingPeriods',
+          'replacementLeaveLinks',
+          'dateScheduleOverrides',
           'version',
           'updatedAt',
           'updatedByUid',

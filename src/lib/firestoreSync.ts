@@ -6,11 +6,18 @@ import {
   serverTimestamp,
   writeBatch,
 } from 'firebase/firestore';
-import { createInitialAppState } from '../data/sampleData';
+import {
+  createInitialAppState,
+  DEFAULT_CALCULATION_SETTINGS,
+} from '../data/sampleData';
 import {
   ApprovalState,
   AuthorizedUserEntry,
+  BalancingPeriodException,
+  CalculationSettings,
+  DateScheduleOverride,
   PublicHoliday,
+  ReplacementLeaveLink,
   ShiftCode,
   ShiftCodeConfig,
   StaffMember,
@@ -68,13 +75,15 @@ export async function resolveUserRole(user: User): Promise<{
     const snap = await getDoc(doc(db, 'authorizedUsers', key));
     if (snap.exists()) {
       const data = snap.data();
-      if (data.active === true && (data.role === 'manager' || data.role === 'staff')) {
+      if (
+        data.active === true &&
+        (data.role === 'manager' || data.role === 'staff')
+      ) {
         return { approved: true, role: data.role as UserRole };
       }
       return { approved: false, role: null };
     }
 
-    // Bootstrapped primary owner
     if (email === BOOTSTRAP_OWNER_EMAIL) {
       return { approved: true, role: 'manager' };
     }
@@ -96,7 +105,6 @@ export async function bootstrapManagerWorkspaceIfNeeded(
   const key = emailToDocKey(email);
   const sample = createInitialAppState();
 
-  // 1. Ensure bootstrapped owner has an explicit record in authorizedUsers + accessDirectory
   if (email === BOOTSTRAP_OWNER_EMAIL) {
     const ownerRef = doc(db, 'authorizedUsers', key);
     const dirRef = doc(db, 'workspace', 'accessDirectory');
@@ -144,11 +152,14 @@ export async function bootstrapManagerWorkspaceIfNeeded(
         await batch.commit();
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, 'workspace/accessDirectory');
+      handleFirestoreError(
+        error,
+        OperationType.WRITE,
+        'workspace/accessDirectory'
+      );
     }
   }
 
-  // 2. Seed fictional workspace/config if empty
   const configRef = doc(db, 'workspace', 'config');
   try {
     const configSnap = await getDoc(configRef);
@@ -160,6 +171,11 @@ export async function bootstrapManagerWorkspaceIfNeeded(
             staff: sample.staff,
             shiftConfigs: sample.shiftConfigs,
             holidays: sample.holidays,
+            calculationSettings: DEFAULT_CALCULATION_SETTINGS,
+            calculationRuleHistory: [DEFAULT_CALCULATION_SETTINGS],
+            balancingPeriods: [],
+            replacementLeaveLinks: [],
+            dateScheduleOverrides: [],
             version: 1,
             updatedAt: serverTimestamp(),
             updatedByUid: user.uid,
@@ -173,7 +189,6 @@ export async function bootstrapManagerWorkspaceIfNeeded(
     handleFirestoreError(error, OperationType.WRITE, 'workspace/config');
   }
 
-  // 3. Seed fictional OCT26, NOV26, DEC26 sample months if not created yet
   for (const monthKey of ['2026-10', '2026-11', '2026-12']) {
     const monthRef = doc(db, 'months', monthKey);
     try {
@@ -202,6 +217,30 @@ export async function bootstrapManagerWorkspaceIfNeeded(
   }
 }
 
+function markApprovedRowsNeedsReview(
+  metaMap: Record<string, StaffMonthMeta>,
+  affectedStaffIds: string[],
+  reason: string
+): { nextMetaMap: Record<string, StaffMonthMeta>; flaggedCount: number } {
+  const nextMetaMap: Record<string, StaffMonthMeta> = { ...metaMap };
+  let flaggedCount = 0;
+
+  for (const staffId of affectedStaffIds) {
+    const existing = nextMetaMap[staffId];
+    if (existing && existing.approval === 'Approved') {
+      nextMetaMap[staffId] = {
+        ...existing,
+        approval: 'Needs Review',
+        needsReviewReason: reason,
+        // Preserve frozen approvedSnapshot untouched!
+      };
+      flaggedCount += 1;
+    }
+  }
+
+  return { nextMetaMap, flaggedCount };
+}
+
 export async function saveShiftCellTransaction(params: {
   monthKey: string;
   staffId: string;
@@ -215,6 +254,7 @@ export async function saveShiftCellTransaction(params: {
   newVersion: number;
   mergedFromOtherPc: boolean;
   mergedByEmail?: string;
+  flaggedForReviewCount: number;
 }> {
   const {
     monthKey,
@@ -235,9 +275,12 @@ export async function saveShiftCellTransaction(params: {
       const snap = await tx.get(monthRef);
 
       if (!snap.exists()) {
+        const key = /^\d{1,2}$/.test(dayStr)
+          ? `${monthKey}-${String(Number(dayStr)).padStart(2, '0')}`
+          : dayStr;
         const schedules = {
           [staffId]: {
-            [dayStr]: newCode,
+            [key]: newCode,
           },
         };
         tx.set(monthRef, {
@@ -251,7 +294,11 @@ export async function saveShiftCellTransaction(params: {
           updatedByEmail: email,
           updatedByName: displayName,
         });
-        return { newVersion: 1, mergedFromOtherPc: false };
+        return {
+          newVersion: 1,
+          mergedFromOtherPc: false,
+          flaggedForReviewCount: 0,
+        };
       }
 
       const data = snap.data();
@@ -260,9 +307,14 @@ export async function saveShiftCellTransaction(params: {
         string,
         Record<string, ShiftCode | ''>
       >;
+      const serverMetaMap = (data.staffMonthMeta ?? {}) as Record<
+        string,
+        StaffMonthMeta
+      >;
       const updatedByEmail = String(data.updatedByEmail ?? 'another PC');
 
       const outcome = resolveShiftCellUpdate({
+        monthKey,
         serverSchedules,
         serverVersion,
         updatedByEmail,
@@ -284,8 +336,15 @@ export async function saveShiftCellTransaction(params: {
         });
       }
 
+      const { nextMetaMap, flaggedCount } = markApprovedRowsNeedsReview(
+        serverMetaMap,
+        outcome.affectedStaffIds,
+        `Schedule changed on ${dayStr} by ${email}`
+      );
+
       tx.update(monthRef, {
         schedules: outcome.nextSchedules,
+        ...(flaggedCount > 0 ? { staffMonthMeta: nextMetaMap } : {}),
         version: outcome.nextVersion,
         updatedAt: serverTimestamp(),
         updatedByUid: user.uid,
@@ -297,6 +356,7 @@ export async function saveShiftCellTransaction(params: {
         newVersion: outcome.nextVersion,
         mergedFromOtherPc: outcome.mergedFromOtherPc,
         mergedByEmail: outcome.mergedByEmail,
+        flaggedForReviewCount: flaggedCount,
       };
     });
   } catch (error) {
@@ -317,6 +377,7 @@ export async function saveShiftBatchTransaction(params: {
   newVersion: number;
   mergedFromOtherPc: boolean;
   mergedByEmail?: string;
+  flaggedForReviewCount: number;
 }> {
   const {
     monthKey,
@@ -336,9 +397,12 @@ export async function saveShiftBatchTransaction(params: {
       if (!snap.exists()) {
         const schedules: Record<string, Record<string, ShiftCode | ''>> = {};
         for (const p of patches) {
+          const key = /^\d{1,2}$/.test(p.dayStr)
+            ? `${monthKey}-${String(Number(p.dayStr)).padStart(2, '0')}`
+            : p.dayStr;
           schedules[p.staffId] = {
             ...(schedules[p.staffId] ?? {}),
-            [p.dayStr]: p.newCode,
+            [key]: p.newCode,
           };
         }
         tx.set(monthRef, {
@@ -352,7 +416,11 @@ export async function saveShiftBatchTransaction(params: {
           updatedByEmail: email,
           updatedByName: displayName,
         });
-        return { newVersion: 1, mergedFromOtherPc: false };
+        return {
+          newVersion: 1,
+          mergedFromOtherPc: false,
+          flaggedForReviewCount: 0,
+        };
       }
 
       const data = snap.data();
@@ -361,9 +429,14 @@ export async function saveShiftBatchTransaction(params: {
         string,
         Record<string, ShiftCode | ''>
       >;
+      const serverMetaMap = (data.staffMonthMeta ?? {}) as Record<
+        string,
+        StaffMonthMeta
+      >;
       const updatedByEmail = String(data.updatedByEmail ?? 'another PC');
 
       const outcome = resolveShiftBatchUpdate({
+        monthKey,
         serverSchedules,
         serverVersion,
         updatedByEmail,
@@ -385,8 +458,15 @@ export async function saveShiftBatchTransaction(params: {
         });
       }
 
+      const { nextMetaMap, flaggedCount } = markApprovedRowsNeedsReview(
+        serverMetaMap,
+        outcome.affectedStaffIds,
+        `Schedule batch updated (${patches.length} cell(s)) by ${email}`
+      );
+
       tx.update(monthRef, {
         schedules: outcome.nextSchedules,
+        ...(flaggedCount > 0 ? { staffMonthMeta: nextMetaMap } : {}),
         version: outcome.nextVersion,
         updatedAt: serverTimestamp(),
         updatedByUid: user.uid,
@@ -398,12 +478,188 @@ export async function saveShiftBatchTransaction(params: {
         newVersion: outcome.nextVersion,
         mergedFromOtherPc: outcome.mergedFromOtherPc,
         mergedByEmail: outcome.mergedByEmail,
+        flaggedForReviewCount: flaggedCount,
       };
     });
   } catch (error) {
     if (error instanceof TransactionConflictError) {
       throw error;
     }
+    handleFirestoreError(error, OperationType.UPDATE, `months/${monthKey}`);
+  }
+}
+
+export async function saveStaffMetaPatchTransaction(params: {
+  monthKey: string;
+  staffId: string;
+  patch: Partial<StaffMonthMeta>;
+  expectedVersion: number;
+  user: User;
+  forceOverwrite?: boolean;
+}): Promise<{
+  newVersion: number;
+  mergedFromOtherPc: boolean;
+  mergedByEmail?: string;
+}> {
+  const {
+    monthKey,
+    staffId,
+    patch,
+    expectedVersion,
+    user,
+    forceOverwrite = false,
+  } = params;
+  const email = user.email?.trim().toLowerCase() ?? '';
+  const displayName = user.displayName || email;
+  const monthRef = doc(db, 'months', monthKey);
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(monthRef);
+
+      if (!snap.exists()) {
+        const meta: StaffMonthMeta = {
+          approval: (patch.approval ?? 'Pending') as ApprovalState,
+          remarks: patch.remarks ?? '',
+          ...(patch.latenessMinutes !== undefined
+            ? { latenessMinutes: Math.max(0, Math.round(patch.latenessMinutes)) }
+            : {}),
+          ...(patch.referenceOverride !== undefined
+            ? { referenceOverride: patch.referenceOverride }
+            : {}),
+          ...(patch.approvedSnapshot !== undefined
+            ? { approvedSnapshot: patch.approvedSnapshot }
+            : {}),
+          ...(patch.needsReviewReason !== undefined
+            ? { needsReviewReason: patch.needsReviewReason }
+            : {}),
+        };
+        tx.set(monthRef, {
+          monthKey,
+          schedules: {},
+          staffMonthMeta: { [staffId]: meta },
+          monthRemarks: '',
+          version: 1,
+          updatedAt: serverTimestamp(),
+          updatedByUid: user.uid,
+          updatedByEmail: email,
+          updatedByName: displayName,
+        });
+        return { newVersion: 1, mergedFromOtherPc: false };
+      }
+
+      const data = snap.data();
+      const serverVersion = Number(data.version ?? 1);
+      const serverMetaMap = (data.staffMonthMeta ?? {}) as Record<
+        string,
+        StaffMonthMeta
+      >;
+      const existingRowMeta = serverMetaMap[staffId] ?? {
+        approval: 'Pending' as ApprovalState,
+        remarks: '',
+      };
+      const updatedByEmail = String(data.updatedByEmail ?? 'another PC');
+
+      const mergedFromOtherPc =
+        !forceOverwrite &&
+        expectedVersion > 0 &&
+        serverVersion !== expectedVersion;
+
+      // Clean undefined keys because Firestore rejects undefined values
+      const nextRowMeta: StaffMonthMeta = { ...existingRowMeta };
+      if (patch.approval !== undefined) nextRowMeta.approval = patch.approval;
+      if (patch.remarks !== undefined) nextRowMeta.remarks = patch.remarks;
+      if (patch.latenessMinutes !== undefined) {
+        nextRowMeta.latenessMinutes = Math.max(
+          0,
+          Math.round(patch.latenessMinutes)
+        );
+      }
+      if (patch.referenceOverride !== undefined) {
+        nextRowMeta.referenceOverride = patch.referenceOverride;
+      }
+      if (patch.approvedSnapshot !== undefined) {
+        nextRowMeta.approvedSnapshot = patch.approvedSnapshot;
+      }
+      if (patch.needsReviewReason !== undefined) {
+        nextRowMeta.needsReviewReason = patch.needsReviewReason;
+      }
+
+      const nextMetaMap = {
+        ...serverMetaMap,
+        [staffId]: nextRowMeta,
+      };
+
+      const nextVersion = serverVersion + 1;
+      tx.update(monthRef, {
+        staffMonthMeta: nextMetaMap,
+        version: nextVersion,
+        updatedAt: serverTimestamp(),
+        updatedByUid: user.uid,
+        updatedByEmail: email,
+        updatedByName: displayName,
+      });
+
+      return {
+        newVersion: nextVersion,
+        mergedFromOtherPc,
+        mergedByEmail: mergedFromOtherPc ? updatedByEmail : undefined,
+      };
+    });
+  } catch (error) {
+    if (error instanceof TransactionConflictError) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, `months/${monthKey}`);
+  }
+}
+
+export async function flagMonthApprovedReportsNeedsReview(params: {
+  monthKey: string;
+  reason: string;
+  user: User;
+}): Promise<number> {
+  const { monthKey, reason, user } = params;
+  const email = user.email?.trim().toLowerCase() ?? '';
+  const displayName = user.displayName || email;
+  const monthRef = doc(db, 'months', monthKey);
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(monthRef);
+      if (!snap.exists()) return 0;
+
+      const data = snap.data();
+      const serverVersion = Number(data.version ?? 1);
+      const serverMetaMap = (data.staffMonthMeta ?? {}) as Record<
+        string,
+        StaffMonthMeta
+      >;
+      const approvedIds = Object.entries(serverMetaMap)
+        .filter(([, meta]) => meta?.approval === 'Approved')
+        .map(([id]) => id);
+
+      if (approvedIds.length === 0) return 0;
+
+      const { nextMetaMap, flaggedCount } = markApprovedRowsNeedsReview(
+        serverMetaMap,
+        approvedIds,
+        reason
+      );
+      if (flaggedCount === 0) return 0;
+
+      tx.update(monthRef, {
+        staffMonthMeta: nextMetaMap,
+        version: serverVersion + 1,
+        updatedAt: serverTimestamp(),
+        updatedByUid: user.uid,
+        updatedByEmail: email,
+        updatedByName: displayName,
+      });
+
+      return flaggedCount;
+    });
+  } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `months/${monthKey}`);
   }
 }
@@ -442,7 +698,8 @@ export async function saveStaffMetaTransaction(params: {
 
       if (!snap.exists()) {
         const meta: StaffMonthMeta = {
-          approval: field === 'approval' ? (newValue as ApprovalState) : 'Pending',
+          approval:
+            field === 'approval' ? (newValue as ApprovalState) : 'Pending',
           remarks: field === 'remarks' ? String(newValue) : '',
         };
         tx.set(monthRef, {
@@ -473,7 +730,11 @@ export async function saveStaffMetaTransaction(params: {
       const updatedByEmail = String(data.updatedByEmail ?? 'another PC');
 
       let mergedFromOtherPc = false;
-      if (!forceOverwrite && expectedVersion > 0 && serverVersion !== expectedVersion) {
+      if (
+        !forceOverwrite &&
+        expectedVersion > 0 &&
+        serverVersion !== expectedVersion
+      ) {
         if (serverVal !== localExpectedValue) {
           throw new TransactionConflictError({
             message: `Another PC modified ${field} for this staff row.`,
@@ -567,7 +828,11 @@ export async function saveMonthRemarksTransaction(params: {
       const updatedByEmail = String(data.updatedByEmail ?? 'another PC');
 
       let mergedFromOtherPc = false;
-      if (!forceOverwrite && expectedVersion > 0 && serverVersion !== expectedVersion) {
+      if (
+        !forceOverwrite &&
+        expectedVersion > 0 &&
+        serverVersion !== expectedVersion
+      ) {
         if (serverRemarks !== localExpectedRemarks) {
           throw new TransactionConflictError({
             message: 'Another PC updated the monthly roster remarks.',
@@ -604,12 +869,19 @@ export async function saveMonthRemarksTransaction(params: {
   }
 }
 
+export interface WorkspaceConfigPatch {
+  staff?: StaffMember[];
+  shiftConfigs?: ShiftCodeConfig[];
+  holidays?: PublicHoliday[];
+  calculationSettings?: CalculationSettings;
+  calculationRuleHistory?: CalculationSettings[];
+  balancingPeriods?: BalancingPeriodException[];
+  replacementLeaveLinks?: ReplacementLeaveLink[];
+  dateScheduleOverrides?: DateScheduleOverride[];
+}
+
 export async function saveWorkspaceConfigTransaction(params: {
-  patch: Partial<{
-    staff: StaffMember[];
-    shiftConfigs: ShiftCodeConfig[];
-    holidays: PublicHoliday[];
-  }>;
+  patch: WorkspaceConfigPatch;
   expectedVersion: number;
   user: User;
   forceOverwrite?: boolean;
@@ -629,6 +901,14 @@ export async function saveWorkspaceConfigTransaction(params: {
           staff: patch.staff ?? sample.staff,
           shiftConfigs: patch.shiftConfigs ?? sample.shiftConfigs,
           holidays: patch.holidays ?? sample.holidays,
+          calculationSettings:
+            patch.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS,
+          calculationRuleHistory: patch.calculationRuleHistory ?? [
+            patch.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS,
+          ],
+          balancingPeriods: patch.balancingPeriods ?? [],
+          replacementLeaveLinks: patch.replacementLeaveLinks ?? [],
+          dateScheduleOverrides: patch.dateScheduleOverrides ?? [],
           version: 1,
           updatedAt: serverTimestamp(),
           updatedByUid: user.uid,
@@ -642,10 +922,14 @@ export async function saveWorkspaceConfigTransaction(params: {
       const serverVersion = Number(data.version ?? 1);
       const updatedByEmail = String(data.updatedByEmail ?? 'another PC');
 
-      if (!forceOverwrite && expectedVersion > 0 && serverVersion !== expectedVersion) {
+      if (
+        !forceOverwrite &&
+        expectedVersion > 0 &&
+        serverVersion !== expectedVersion
+      ) {
         throw new TransactionConflictError({
           message:
-            'Another PC updated Staff, Shift Codes, or Public Holidays since you opened this view.',
+            'Another PC updated Staff, Shift Codes, Holidays, or Calculation Rules since you opened this view.',
           yourValue: 'Your pending configuration update',
           serverValue: `Updated workspace config (v${serverVersion})`,
           serverVersion,
@@ -654,7 +938,7 @@ export async function saveWorkspaceConfigTransaction(params: {
       }
 
       const nextVersion = serverVersion + 1;
-      tx.update(configRef, {
+      const updatePayload: Record<string, unknown> = {
         staff: patch.staff ?? data.staff,
         shiftConfigs: patch.shiftConfigs ?? data.shiftConfigs,
         holidays: patch.holidays ?? data.holidays,
@@ -663,8 +947,25 @@ export async function saveWorkspaceConfigTransaction(params: {
         updatedByUid: user.uid,
         updatedByEmail: email,
         updatedByName: displayName,
-      });
+      };
 
+      if (patch.calculationSettings !== undefined) {
+        updatePayload.calculationSettings = patch.calculationSettings;
+      }
+      if (patch.calculationRuleHistory !== undefined) {
+        updatePayload.calculationRuleHistory = patch.calculationRuleHistory;
+      }
+      if (patch.balancingPeriods !== undefined) {
+        updatePayload.balancingPeriods = patch.balancingPeriods;
+      }
+      if (patch.replacementLeaveLinks !== undefined) {
+        updatePayload.replacementLeaveLinks = patch.replacementLeaveLinks;
+      }
+      if (patch.dateScheduleOverrides !== undefined) {
+        updatePayload.dateScheduleOverrides = patch.dateScheduleOverrides;
+      }
+
+      tx.update(configRef, updatePayload);
       return nextVersion;
     });
   } catch (error) {
@@ -698,7 +999,9 @@ export async function upsertAuthorizedUser(params: {
       const existingUsers: AuthorizedUserEntry[] = dirSnap.exists()
         ? ((dirSnap.data().users ?? []) as AuthorizedUserEntry[])
         : [];
-      const dirVersion = dirSnap.exists() ? Number(dirSnap.data().version ?? 1) : 0;
+      const dirVersion = dirSnap.exists()
+        ? Number(dirSnap.data().version ?? 1)
+        : 0;
 
       const entry: AuthorizedUserEntry = {
         emailKey: key,
@@ -780,7 +1083,8 @@ export async function removeAuthorizedUser(params: {
       }
 
       if (dirSnap.exists()) {
-        const existingUsers = (dirSnap.data().users ?? []) as AuthorizedUserEntry[];
+        const existingUsers = (dirSnap.data().users ??
+          []) as AuthorizedUserEntry[];
         const dirVersion = Number(dirSnap.data().version ?? 1);
         const nextUsers = existingUsers.filter(
           (u) => u.emailKey !== params.emailKey
