@@ -1,0 +1,34 @@
+SEKAMA PHARMACY,,,,,,,,,,,,,,,,,,,,,
+RETAIL MANAGEMENT SYSTEM (RMS),,,,,,,,,,,,,,,,,,,,,
+Num,STAFF/SALESMAN ID,D.O.B,Staff Name,IC (eg:920322-13-5795),Position,Status,,Date(d/m/y),Weekly Hr,Salary,Address,H/P No,BANK,A/C No,EPF No,Date Joined,Marital,Nick Name,Emergency Contact Num,Education Level,Email
+1,TSY910329135692,29/03/91,TIONG SHUI YING,910329-13-5692,PhIC,Confirmed,Since: ,01/01/2021,40hr,>3k,"NO 88, LORONG 5 TAMAN TIYA VISTA 94300 KOTA SAMARAHAN SARAWAK",0168961814,HLB,03301010497,72010679,1/1/2021,Married,HANNAH,016-8607573,BACHELOR IN PHARMACY(HONS),waterink91@hotmail.com
+2,,,,,,,,,,,,,,,,,,JONAH,,,
+3,,,,,,,,,,,,,,,,,,,,,
+4,AIN990106135022,06/01/99,NUR AIN SYAFIQAH MOHAMAD KERIMI,990106-13-5022,Pharmacist Assistant,Confirmed,Since: ,01/04/2021,45hr,<3k,"129, KAMPUNG SIMPANG TIGA OFF JALAN MENDU",014-3592119,HLB,01750589038,21803588,1/1/2021,Married,AIN,012-8818227,DIPLOMA IN MECHANICAL ENGINEERING,ainmohamadkerimi@gmail.com
+5,AAG991122135051,22/11/99,ANTHONY ANAK GREGORY,991122-13-5051,Pharmacist Assistant,Unconfirmed,From:,19/10/2026,45hr,<3k,"NO 24, LORONG 8 KAMPUNG SERATAU, BATU 15 JLN KUCHING SERIAN 94200, KUCHING, SARAWAK",011-12007152,BSN,1399541000278118,24251998,19/10/2026,Single,ANTHONY,016-8834200,Diploma Pembantu Perubatan,anthnygregry@gmail.com
+6,ALAAL041229130198,29/12/04,ANDREA LYNNA ANAK ANDEW LANA,041229-13-0198,Health Advisor,Newly Join,From:,01/04/2026,45hr,<3k,"NO 107 A LORONG 10 KAMPUNG TABUAN DAYAK 93350 KUCHING, SARAWAK",013-6732370,,,,01/04/2026,Single,ANDREA,014-2864948,DIPLOMA IN HEALTHCARE,andrealynna1229@gmail.com
+7,FARAH040408130674,08/04/04,NUR FARAH FADLIANA BINTI ABDULLAH ,040408-13-0674,Pharmacist Assistant,Resign Notice,Last day:,23/10/2026,45hr,<3k,"11-03-09, Block 11, Taman Sri Harmoni Batu 8, Jln Matang, 93050, Kuching, Sarawak",,,,,15/07/2026,Single,FARAH,,,
+8,,,BIBI,,,,,,,,,,,,,,,BIBI,,,
+9,,,AZALIA HONEY ANAK PATRICK,,,,,,,,,,,,,,,AZALIA,,,
+10,,,,,,,,,,,,,,,,,,,,,
+A,,,,,,,,,,,,,,,,,,A,,,
+B,,,,,,,,,,,,,,,,,,,,,
+C,TCH920322135795,22/03/92,TING CHIONG HOU,920322-13-5795,PhDirector,Confirmed,Since: ,01/11/2020,45hr,>3k,"286, LORONG KERANJI 4F3, TABUAN DESA 93350",016-8607573,HLB,01750589162,71853836,1/1/2021,Married,JONAH (HQ),016-8607673,BACHELOR IN PHARMACY(HONS),jonahtch_92@hotmail.com
+D,SNBM910218135294,18/02/91,SITI NURHIDAYAH BINTI MAHMUD,910218-13-5294,Customer Executive,Confirmed,Since: ,01/05/2021,45hr,<3k,KAMPUNG RANGAWAN SADONG JAYA 94600 ASAJAYA SARAWAK,016-8653640,HLB,01750589045,18387661,26/4/2021,Single,SITI (HQ),016-8653640,DIPLOMA INFORMATION MANAGEMENT,snurhidayah02@gmail.com
+,,,,,,,,,,,,,,,,,,,,,
+,,,,,,,,,,,,,,,,,,,,,
+Num,,,,,,,,,,,,,,,,,,,,,
+1,,92,03,22,,,,,,,,,,,,,,,,,
+2,,91,03,29,,,,,,,,,,,,,,,,,
+3,,,,,,,,,,,,,,,,,,,,,
+4,,,,,,,,,,,,,,,,,,,,,
+5,,99,01,06,,,,,,,,,,,,,,,,,
+6,,99,11,22,,,,,,,,,,,,,,,,,
+7,,04,12,29,,,,,,,,,,,,,,,,,
+8,,04,04,08,,,,,,,,,,,,,,,,,
+A,,,,,,,,,,,,,,,,,,,,,
+B,,,,,,,,,,,,,,,,,,,,,
+C,,,,,,,,,,,,,,,,,,,,,
+D,,,,,,,,,,,,,,,,,,,,,
+E,,,,,,,,,,,,,,,,,,,,,
+F,,91,02,18,,,,,,,,,,,,,,,,,

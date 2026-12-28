@@ -1,0 +1,209 @@
+{
+  "entities": {
+    "AuthorizedUser": {
+      "title": "AuthorizedUser",
+      "description": "Server-enforced access control entry mapping a verified Google email key to a role (manager or staff) and active status.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["manager", "staff"]
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "addedByUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "email",
+        "displayName",
+        "role",
+        "active",
+        "addedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AccessDirectory": {
+      "title": "AccessDirectory",
+      "description": "Manager-only single-document directory of approved Google emails for efficient 1-read access management.",
+      "type": "object",
+      "properties": {
+        "users": {
+          "type": "array",
+          "description": "Bounded list (max 60) of approved user summary entries."
+        },
+        "version": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "maxLength": 160
+        }
+      },
+      "required": [
+        "users",
+        "version",
+        "updatedAt",
+        "updatedByUid",
+        "updatedByEmail"
+      ]
+    },
+    "WorkspaceConfig": {
+      "title": "WorkspaceConfig",
+      "description": "Shared workspace configuration containing fictional sample staff, 29 shift-code configurations, and public holidays.",
+      "type": "object",
+      "properties": {
+        "staff": {
+          "type": "array",
+          "description": "Bounded list (max 60) of non-sensitive staff roster records."
+        },
+        "shiftConfigs": {
+          "type": "array",
+          "description": "Bounded list (max 40) of shift-code definitions."
+        },
+        "holidays": {
+          "type": "array",
+          "description": "Bounded list (max 100) of public holiday records."
+        },
+        "version": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "updatedByName": {
+          "type": "string",
+          "maxLength": 120
+        }
+      },
+      "required": [
+        "staff",
+        "shiftConfigs",
+        "holidays",
+        "version",
+        "updatedAt",
+        "updatedByUid",
+        "updatedByEmail",
+        "updatedByName"
+      ]
+    },
+    "MonthTimetable": {
+      "title": "MonthTimetable",
+      "description": "Single-document monthly timetable storing shift assignments, staff approval/remarks metadata, monthly notes, and optimistic concurrency version.",
+      "type": "object",
+      "properties": {
+        "monthKey": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}$",
+          "maxLength": 7
+        },
+        "schedules": {
+          "type": "object",
+          "description": "Nested map of staffId -> dayNumberString -> ShiftCode."
+        },
+        "staffMonthMeta": {
+          "type": "object",
+          "description": "Map of staffId -> { approval, remarks }."
+        },
+        "monthRemarks": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "version": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "updatedByName": {
+          "type": "string",
+          "maxLength": 120
+        }
+      },
+      "required": [
+        "monthKey",
+        "schedules",
+        "staffMonthMeta",
+        "monthRemarks",
+        "version",
+        "updatedAt",
+        "updatedByUid",
+        "updatedByEmail",
+        "updatedByName"
+      ]
+    }
+  },
+  "firestore": {
+    "/authorizedUsers/{userKey}": {
+      "schema": "AuthorizedUser",
+      "description": "Approved user authorization record keyed by normalized verified email."
+    },
+    "/workspace/accessDirectory": {
+      "schema": "AccessDirectory",
+      "description": "Manager-only directory of approved users for 1-read UI listing."
+    },
+    "/workspace/config": {
+      "schema": "WorkspaceConfig",
+      "description": "Shared fictional staff, shift codes, and public holidays."
+    },
+    "/months/{monthId}": {
+      "schema": "MonthTimetable",
+      "description": "Monthly timetable document (e.g., 2026-11) with optimistic concurrency version."
+    }
+  }
+}

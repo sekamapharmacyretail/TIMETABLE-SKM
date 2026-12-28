@@ -1,0 +1,8 @@
+{
+  "name": "Sekama Pharmacy — Staff Timetable Preview",
+  "description": "Visual and interactive monthly staff timetable preview for Sekama Pharmacy with shift-code configuration, staff management, public holidays, and pending calculation placeholders.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
