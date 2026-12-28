@@ -2044,7 +2044,7 @@ export function TimetableView({
                 title={
                   cfg.meaning
                     ? `${cfg.code}: ${cfg.meaning}`
-                    : `${cfg.code}: Calculation rules pending`
+                    : `${cfg.code}: Needs configuration`
                 }
                 className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 text-xs ${colors.bg} ${colors.border}`}
               >
@@ -2052,7 +2052,7 @@ export function TimetableView({
                   {cfg.code}
                 </span>
                 <span className="text-[11px] text-slate-600">
-                  {cfg.meaning || 'Pending'}
+                  {cfg.meaning || 'Needs config'}
                 </span>
               </div>
             );

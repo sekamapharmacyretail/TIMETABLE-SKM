@@ -280,7 +280,14 @@ export const INITIAL_SAMPLE_HOLIDAYS: PublicHoliday[] = [
   {
     id: 'ph-dec-1',
     date: '2026-12-25',
-    name: 'Sample Holiday C (Edit via Date Data)',
+    name: 'Christmas Day (Sample — Verify in Public Holidays)',
+    outletRegion: 'All',
+    isSamplePlaceholder: true,
+  },
+  {
+    id: 'ph-jan-1',
+    date: '2027-01-01',
+    name: 'New Year’s Day (Sample — Verify in Public Holidays)',
     outletRegion: 'All',
     isSamplePlaceholder: true,
   },

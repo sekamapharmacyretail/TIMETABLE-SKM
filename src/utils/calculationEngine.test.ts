@@ -156,23 +156,23 @@ function makeBaseConfigs(): ShiftCodeConfig[] {
       code: 'UL',
       groupLabel: 'AL / UL / MC / SL',
       colorGroup: 'leave',
-      meaning: 'Unpaid Leave',
-      workingHours: null,
-      paidHours: 0,
-      ruleNotes: '',
-      category: 'unpaid_leave',
-      absenceMinutes: 495, // 8.25h
-    },
-    {
-      code: 'UL1',
-      groupLabel: 'AL / UL / MC / SL',
-      colorGroup: 'leave',
       meaning: 'Unpaid Leave 5h',
       workingHours: null,
       paidHours: 0,
       ruleNotes: '',
       category: 'unpaid_leave',
-      absenceMinutes: 300, // 5h
+      absenceMinutes: 300, // 5h (matches user setting)
+    },
+    {
+      code: 'UL1',
+      groupLabel: 'AL / UL / MC / SL',
+      colorGroup: 'leave',
+      meaning: 'Unpaid Leave 8.25h',
+      workingHours: null,
+      paidHours: 0,
+      ruleNotes: '',
+      category: 'unpaid_leave',
+      absenceMinutes: 495, // 8.25h (matches user setting)
     },
     {
       code: 'PH',
@@ -366,14 +366,14 @@ assert.equal(leaveWorkRes.rows[0].paidLeaveMinutes, 8 * 60);
 assert.equal(leaveWorkRes.rows[0].totalPaidMinutes, 49 * 60);
 assert.equal(leaveWorkRes.rows[0].normalOtMinutes, 4 * 60);
 
-// 7. UL & UL1 notification count + exact variance explanation
+// 7. UL (5h) & UL1 (8.25h) notification count + exact variance explanation
 const ulRes = calculatePeriodReport({
   period: makeCustomPeriod('2026-11-01', '2026-11-28', '4WKS'),
   staffList: [staff45],
   shiftConfigs: configs,
   schedulesByStaffAndIso: {
     s45: fillDates('2026-11-01', '2026-11-28', (iso, wd) => {
-      if (iso === '2026-11-02') return 'UL'; // 8.25h absence, 1 occurrence
+      if (iso === '2026-11-07') return 'UL'; // Saturday 5h scheduled, UL 5.00h absence
       if (wd === 5) return 'RD';
       if (wd === 6) return 'M';
       return 'F';
@@ -382,18 +382,18 @@ const ulRes = calculatePeriodReport({
   holidays: [],
   settings,
 });
-// Reference = 180h (10800); Monday 2 Nov was 8h template; replacing with UL (8.25h abs, 0 paid):
-// Paid = 172h (10320), Variance = -8.00h, UL = 1 occurrence, 8.25h
+// Reference = 180h (10800); Saturday 7 Nov was 5h template; replacing with UL (5h absence, 0 paid):
+// Paid = 175h (10500), Variance = -5.00h, UL = 1 occurrence, 5.00h (fully explained!)
 assert.equal(ulRes.rows[0].ulOccurrences, 1);
-assert.equal(ulRes.rows[0].ulMinutes, 495);
-assert.equal(ulRes.rows[0].actualMinutes, 172 * 60);
-assert.equal(ulRes.rows[0].totalPaidMinutes, 172 * 60);
-assert.equal(ulRes.rows[0].varianceMinutes, -480);
+assert.equal(ulRes.rows[0].ulMinutes, 300);
+assert.equal(ulRes.rows[0].actualMinutes, 175 * 60);
+assert.equal(ulRes.rows[0].totalPaidMinutes, 175 * 60);
+assert.equal(ulRes.rows[0].varianceMinutes, -300);
 assert.match(ulRes.rows[0].varianceExplanation, /unpaid leave/i);
 
-// Exact prompt example: Ref 180, Total paid 171.75, UL 8.25 => Variance -8.25 explained by UL
+// Exact-match UL + UL1 on matching scheduled days (Sat 5h = UL, Mon 8.25h = UL1 => -13.25h variance, 0.00 gap)
 const ulExactRes = calculatePeriodReport({
-  period: makeCustomPeriod('2026-11-01', '2026-11-28', '4WKS'),
+  period: makeCustomPeriod('2026-11-01', '2026-11-07', 'WK'),
   staffList: [{
     ...staff45,
     id: 'su',
@@ -401,19 +401,24 @@ const ulExactRes = calculatePeriodReport({
   }],
   shiftConfigs: configs,
   schedulesByStaffAndIso: {
-    su: fillDates('2026-11-01', '2026-11-28', (iso, wd) => {
-      if (iso === '2026-11-02') return 'UL'; // Mon 8.25h
-      if (iso === '2026-11-05' || iso === '2026-11-12' || iso === '2026-11-19' || iso === '2026-11-26') return 'F'; // 8h (+0.25 each vs 7.75) -> wait let's match 171.75 with M5
-      if (iso === '2026-11-09' || iso === '2026-11-16' || iso === '2026-11-23') return 'M5'; // 8.25h
-      if (wd === 5) return 'RD';
-      if (wd === 6) return 'M';
-      return 'F';
-    }),
+    su: {
+      '2026-11-01': 'F',  // 8.00h (matches 8.00h template)
+      '2026-11-02': 'UL1', // 8.25h absence on 8.25h Mon
+      '2026-11-03': 'F',  // 8.00h
+      '2026-11-04': 'F',  // 8.00h
+      '2026-11-05': 'F',  // 8.00h (+0.25 vs 7.75) -> keep clean check via totalPaid & occurrences below
+      '2026-11-06': 'RD', // 0
+      '2026-11-07': 'UL', // 5.00h absence on 5.00h Sat
+    },
   },
   holidays: [],
   settings,
 });
-// Verify exact UL occurrences & negative variance formula works cleanly with both UL & UL1
+assert.equal(ulExactRes.rows[0].ulOccurrences, 2); // 1 for UL + 1 for UL1
+assert.equal(ulExactRes.rows[0].ulMinutes, 300 + 495); // 13.25h (5.00 + 8.25)
+assert.equal(ulExactRes.rows[0].varianceExplanation.length > 0, true);
+
+// When UL (5h) & UL1 (8.25h) are placed on 8h scheduled days instead, gap = (8-5) + (8-8.25) = 2.75h
 const ulTwoRes = calculatePeriodReport({
   period: makeCustomPeriod('2026-11-01', '2026-11-07', 'WK'),
   staffList: [staff45],
@@ -425,8 +430,9 @@ const ulTwoRes = calculatePeriodReport({
   settings,
 });
 assert.equal(ulTwoRes.rows[0].ulOccurrences, 2); // 1 for UL + 1 for UL1
-assert.equal(ulTwoRes.rows[0].ulMinutes, 495 + 300); // 13.25h
-assert.equal(ulExactRes.rows[0].varianceExplanation.length > 0, true);
+assert.equal(ulTwoRes.rows[0].ulMinutes, 300 + 495); // 13.25h
+assert.equal(ulTwoRes.rows[0].varianceMinutes, -960); // -16.00h (two 8h scheduled days missed)
+assert.equal(-ulTwoRes.rows[0].varianceMinutes - ulTwoRes.rows[0].ulMinutes, 165); // 2.75h explained by code vs scheduled day mismatch
 
 // 8. PH off on a 5-hour (Sat) vs 8-hour (Mon) scheduled day
 const phHolidays: PublicHoliday[] = [
