@@ -104,7 +104,7 @@
         },
         "calculationSettings": {
           "type": "object",
-          "description": "Active RMS calculation settings (reference hours method, leave source, separate paid/unpaid leave OT treatments, overnight PH boundary policy, OT multipliers, PH threshold, monetary estimate toggle & divisors, outlet region)."
+          "description": "Active RMS calculation settings (reference hours method, leave source, separate paid/unpaid leave OT treatments, overnight PH boundary policy, overnight break allocation policy, OT multipliers, PH threshold, monetary estimate toggle & divisors, outlet region)."
         },
         "calculationRuleHistory": {
           "type": "array",

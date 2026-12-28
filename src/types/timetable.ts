@@ -61,6 +61,8 @@ export interface ShiftCodeConfig {
   category?: ShiftCalculationCategory | null;
   grossMinutes?: number | null;
   unpaidBreakMinutes?: number | null;
+  unpaidBreakStartTime?: string; // Optional recorded break start HH:MM
+  unpaidBreakEndTime?: string; // Optional recorded break end HH:MM
   netWorkingMinutes?: number | null;
   startTime?: string; // Optional HH:MM
   endTime?: string; // Optional HH:MM
@@ -234,6 +236,10 @@ export type LeaveOtTreatment = 'reduces_requirement' | 'full_target_worked_only'
 export type PaidLeaveOtTreatment = 'reduces_requirement' | 'full_target_worked_only';
 export type UnpaidLeaveOtTreatment = 'full_target_worked_only' | 'reduces_requirement';
 export type OvernightPhPolicy = 'start_date_basis' | 'split_by_actual_date';
+export type OvernightBreakAllocationMethod =
+  | 'pre_midnight_first'
+  | 'post_midnight_first'
+  | 'proportional';
 
 export interface CalculationSettings {
   effectiveFrom: string; // YYYY-MM-DD
@@ -249,6 +255,7 @@ export interface CalculationSettings {
   paidLeaveOtTreatment?: PaidLeaveOtTreatment;
   unpaidLeaveOtTreatment?: UnpaidLeaveOtTreatment;
   overnightPhPolicy?: OvernightPhPolicy;
+  overnightBreakAllocation?: OvernightBreakAllocationMethod;
   monetaryEstimatesEnabled: boolean;
   hourlyRateDivisorDays: number; // Default 26
   hourlyRateDivisorHours: number; // Default 8

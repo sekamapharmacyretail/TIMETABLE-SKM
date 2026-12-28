@@ -148,6 +148,7 @@ service cloud.firestore {
           'paidLeaveOtTreatment',
           'unpaidLeaveOtTreatment',
           'overnightPhPolicy',
+          'overnightBreakAllocation',
           'monetaryEstimatesEnabled',
           'hourlyRateDivisorDays',
           'hourlyRateDivisorHours',
@@ -167,6 +168,7 @@ service cloud.firestore {
         (!('paidLeaveOtTreatment' in settings) || settings.paidLeaveOtTreatment in ['reduces_requirement', 'full_target_worked_only']) &&
         (!('unpaidLeaveOtTreatment' in settings) || settings.unpaidLeaveOtTreatment in ['full_target_worked_only', 'reduces_requirement']) &&
         (!('overnightPhPolicy' in settings) || settings.overnightPhPolicy in ['start_date_basis', 'split_by_actual_date']) &&
+        (!('overnightBreakAllocation' in settings) || settings.overnightBreakAllocation in ['pre_midnight_first', 'post_midnight_first', 'proportional']) &&
         settings.monetaryEstimatesEnabled is bool &&
         settings.hourlyRateDivisorDays is number && settings.hourlyRateDivisorDays > 0 && settings.hourlyRateDivisorDays <= 366 &&
         settings.hourlyRateDivisorHours is number && settings.hourlyRateDivisorHours > 0 && settings.hourlyRateDivisorHours <= 24 &&

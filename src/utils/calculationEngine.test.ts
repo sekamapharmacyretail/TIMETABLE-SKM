@@ -1039,6 +1039,95 @@ assert.equal(f8OutOfSplit.rows[0].ordinaryMinutes, 420); // 7.00h non-PH on Dec 
 assert.equal(f8OutOfSplit.rows[0].phAboveMinutes, 0);
 assert.equal(f8OutOfSplit.rows[0].ordinaryMinutes + (f8OutOfSplit.rows[0].normalOtMinutes ?? 0) + (f8OutOfSplit.rows[0].phWithinMinutes ?? 0) + (f8OutOfSplit.rows[0].phAboveMinutes ?? 0), 480);
 
+// Overnight break allocation: fallback methods (post_midnight_first & proportional) + recorded break timing
+const splitPostFirst = splitOvernightShiftMinutes(nightCfg, '2026-12-24', 'post_midnight_first')!;
+assert.equal(splitPostFirst.breakAllocationSource, 'configured_policy');
+assert.equal(splitPostFirst.breakFromPreMinutes, 0);
+assert.equal(splitPostFirst.breakFromPostMinutes, 60);
+assert.equal(splitPostFirst.preNetMinutes, 120);
+assert.equal(splitPostFirst.postNetMinutes, 360);
+assert.equal(splitPostFirst.totalNetMinutes, 480);
+
+const splitProp = splitOvernightShiftMinutes(nightCfg, '2026-12-24', 'proportional')!;
+assert.equal(splitProp.breakAllocationSource, 'configured_policy');
+assert.equal(splitProp.breakFromPreMinutes, 13); // round(60 * 120 / 540) = 13
+assert.equal(splitProp.breakFromPostMinutes, 47); // 60 - 13 = 47
+assert.equal(splitProp.preNetMinutes, 107);
+assert.equal(splitProp.postNetMinutes, 373);
+assert.equal(splitProp.totalNetMinutes, 480);
+
+const nightWithRecordedBreak: ShiftCodeConfig = {
+  ...nightCfg,
+  unpaidBreakStartTime: '01:00',
+  unpaidBreakEndTime: '02:00',
+};
+const splitRecorded = splitOvernightShiftMinutes(
+  nightWithRecordedBreak,
+  '2026-12-24',
+  'pre_midnight_first'
+)!;
+assert.equal(splitRecorded.breakAllocationSource, 'recorded_timing');
+assert.equal(splitRecorded.breakFromPreMinutes, 0);
+assert.equal(splitRecorded.breakFromPostMinutes, 60);
+assert.equal(splitRecorded.preNetMinutes, 120);
+assert.equal(splitRecorded.postNetMinutes, 360);
+assert.equal(splitRecorded.totalNetMinutes, 480);
+
+const splitRecordedSpanning = splitOvernightShiftMinutes(
+  { ...nightCfg, unpaidBreakStartTime: '23:30', unpaidBreakEndTime: '00:30' },
+  '2026-12-24',
+  'pre_midnight_first'
+)!;
+assert.equal(splitRecordedSpanning.breakAllocationSource, 'recorded_timing');
+assert.equal(splitRecordedSpanning.breakFromPreMinutes, 30);
+assert.equal(splitRecordedSpanning.breakFromPostMinutes, 30);
+assert.equal(splitRecordedSpanning.preNetMinutes, 90);
+assert.equal(splitRecordedSpanning.postNetMinutes, 390);
+assert.equal(splitRecordedSpanning.totalNetMinutes, 480);
+
+const f8RecordedSplit = calculatePeriodReport({
+  period: makeCustomPeriod('2026-12-24', '2026-12-26', 'XMAS'),
+  staffList: [staff45],
+  shiftConfigs: configs.map((c) => (c.code === 'N' ? nightWithRecordedBreak : c)),
+  schedulesByStaffAndIso: { s45: { '2026-12-24': 'N' } },
+  holidays: xmasOnly,
+  settings: {
+    ...settings,
+    overnightPhPolicy: 'split_by_actual_date',
+    overnightBreakAllocation: 'pre_midnight_first', // overridden by recorded timing!
+  },
+});
+assert.equal(f8RecordedSplit.rows[0].ordinaryMinutes, 120);
+assert.equal(f8RecordedSplit.rows[0].phWithinMinutes, 360);
+const dec24RecordedNote =
+  f8RecordedSplit.rows[0].dailyBreakdown.find((d) => d.dateIso === '2026-12-24')?.overnightNote ?? '';
+assert.match(dec24RecordedNote, /Recorded break \(01:00–02:00\): 0m pre \/ 60m post/);
+
+const dec24FallbackNote =
+  f8IntoSplit.rows[0].dailyBreakdown.find((d) => d.dateIso === '2026-12-24')?.overnightNote ?? '';
+assert.match(dec24FallbackNote, /Pre-midnight first: 60m pre \/ 0m post/);
+
+const f8Snap = buildApprovedSnapshotSummary({
+  row: f8IntoSplit.rows[0],
+  configVersion: 1,
+  rulesEffectiveFrom: '2026-01-01',
+  approvedByEmail: 'sekamapharmacy@gmail.com',
+  approvedAt: '2026-12-27T00:00:00Z',
+  settings: {
+    ...settings,
+    overnightPhPolicy: 'split_by_actual_date',
+    overnightBreakAllocation: 'pre_midnight_first',
+  },
+});
+assert.equal(
+  getSnapshotDriftReasons(f8Snap, f8IntoSplit.rows[0], {
+    ...settings,
+    overnightPhPolicy: 'split_by_actual_date',
+    overnightBreakAllocation: 'proportional',
+  }).some((r) => /Calculation settings changed/i.test(r)),
+  true
+);
+
 // Finding #9: Two-PC CalculationSettings 3-way merge + full JSON round-trip
 const baseSettingsObj: Record<string, unknown> = { ...DEFAULT_CALCULATION_SETTINGS };
 const serverMovedSettings: Record<string, unknown> = {

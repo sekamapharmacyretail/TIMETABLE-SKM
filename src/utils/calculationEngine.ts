@@ -4,6 +4,7 @@ import {
   CalculationSettings,
   CompactSnapshotDay,
   DateScheduleOverride,
+  OvernightBreakAllocationMethod,
   OvernightPhPolicy,
   PaidLeaveOtTreatment,
   PeriodReportSnapshotSummary,
@@ -53,6 +54,26 @@ export function resolveOvernightPhPolicy(
   settings: CalculationSettings
 ): OvernightPhPolicy {
   return settings.overnightPhPolicy ?? 'start_date_basis';
+}
+
+export function resolveOvernightBreakAllocation(
+  settings: CalculationSettings
+): OvernightBreakAllocationMethod {
+  return settings.overnightBreakAllocation ?? 'pre_midnight_first';
+}
+
+export function describeOvernightBreakAllocation(
+  method: OvernightBreakAllocationMethod
+): string {
+  switch (method) {
+    case 'post_midnight_first':
+      return 'Post-midnight first';
+    case 'proportional':
+      return 'Proportional to gross minutes';
+    case 'pre_midnight_first':
+    default:
+      return 'Pre-midnight first';
+  }
 }
 
 export interface BalancingPeriodValidationResult {
@@ -153,6 +174,10 @@ export interface OvernightShiftSplit {
   preGrossMinutes: number;
   postGrossMinutes: number;
   breakMinutesDeductedOnce: number;
+  breakFromPreMinutes: number;
+  breakFromPostMinutes: number;
+  breakAllocationSource: 'recorded_timing' | 'configured_policy';
+  breakAllocationLabel: string;
   preNetMinutes: number;
   postNetMinutes: number;
   totalNetMinutes: number;
@@ -160,18 +185,31 @@ export interface OvernightShiftSplit {
 
 /**
  * Splits an overnight shift across midnight while deducting unpaid break ONCE only.
+ * Policy:
+ * 1) If valid recorded break start/end times exist on the shift code, deduct the exact
+ *    pre-midnight and post-midnight overlap with the shift window.
+ * 2) Otherwise, apply the explicit configured fallback method:
+ *    - 'pre_midnight_first' (default)
+ *    - 'post_midnight_first'
+ *    - 'proportional' (rounded to integer minutes, remainder kept on pre-midnight side)
  */
 export function splitOvernightShiftMinutes(
   cfg: ShiftCodeConfig,
-  startDateIso: string
+  startDateIso: string,
+  allocationMethod: OvernightBreakAllocationMethod = 'pre_midnight_first'
 ): OvernightShiftSplit | null {
   const s = cfg.startTime ? parseTimeToMinutes(cfg.startTime) : null;
   const e = cfg.endTime ? parseTimeToMinutes(cfg.endTime) : null;
   if (s === null || e === null) return null;
 
-  const crossesMidnight = e < s || (e === s && Boolean(cfg.isOvernight)) || Boolean(cfg.isOvernight && e <= s);
+  const crossesMidnight =
+    e < s ||
+    (e === s && Boolean(cfg.isOvernight)) ||
+    Boolean(cfg.isOvernight && e <= s);
   if (!crossesMidnight) return null;
 
+  const shiftStartAbs = s; // [s, 1440 + e]
+  const shiftEndAbs = 1440 + e;
   const preGrossMinutes = 1440 - s;
   const postGrossMinutes = e;
   const grossTotal = preGrossMinutes + postGrossMinutes;
@@ -183,22 +221,84 @@ export function splitOvernightShiftMinutes(
       ? Math.round(cfg.unpaidBreakMinutes)
       : 0;
 
-  // If explicit netWorkingMinutes is configured and differs, infer effective break once
-  const totalNetMinutes =
+  // Check for valid recorded break window first
+  const bs = cfg.unpaidBreakStartTime
+    ? parseTimeToMinutes(cfg.unpaidBreakStartTime)
+    : null;
+  const be = cfg.unpaidBreakEndTime
+    ? parseTimeToMinutes(cfg.unpaidBreakEndTime)
+    : null;
+
+  let recordedOverlapPre: number | null = null;
+  let recordedOverlapPost: number | null = null;
+  let recordedDuration: number | null = null;
+
+  if (bs !== null && be !== null && bs !== be) {
+    // Map break start onto the shift timeline [shiftStartAbs, shiftEndAbs]
+    const bStartAbs = bs < shiftStartAbs ? bs + 1440 : bs;
+    const rawBreakDur = be > bs ? be - bs : be + 1440 - bs;
+    const bEndAbs = bStartAbs + rawBreakDur;
+    const clampedStart = Math.max(shiftStartAbs, bStartAbs);
+    const clampedEnd = Math.min(shiftEndAbs, bEndAbs);
+    if (clampedEnd > clampedStart) {
+      recordedOverlapPre = Math.max(0, Math.min(clampedEnd, 1440) - clampedStart);
+      recordedOverlapPost = Math.max(0, clampedEnd - Math.max(clampedStart, 1440));
+      recordedDuration = recordedOverlapPre + recordedOverlapPost;
+    }
+  }
+
+  // If explicit netWorkingMinutes is configured and differs, respect it once;
+  // otherwise use recorded break duration if valid, else rawBreak.
+  const inferredBreak =
     typeof cfg.netWorkingMinutes === 'number' &&
     Number.isFinite(cfg.netWorkingMinutes) &&
     cfg.netWorkingMinutes >= 0
-      ? Math.round(cfg.netWorkingMinutes)
-      : Math.max(0, grossTotal - rawBreak);
+      ? Math.max(0, grossTotal - Math.round(cfg.netWorkingMinutes))
+      : recordedDuration !== null
+      ? recordedDuration
+      : rawBreak;
 
-  const breakMinutesDeductedOnce = Math.max(0, grossTotal - totalNetMinutes);
+  const breakMinutesDeductedOnce = Math.min(grossTotal, inferredBreak);
 
-  // Deduct unpaid break ONCE deterministically (pre-midnight first, remainder post-midnight)
-  const breakFromPre = Math.min(preGrossMinutes, breakMinutesDeductedOnce);
-  const breakFromPost = Math.max(0, breakMinutesDeductedOnce - breakFromPre);
+  let breakFromPreMinutes = 0;
+  let breakFromPostMinutes = 0;
+  let breakAllocationSource: 'recorded_timing' | 'configured_policy' = 'configured_policy';
+  let breakAllocationLabel = describeOvernightBreakAllocation(allocationMethod);
 
-  const preNetMinutes = Math.max(0, preGrossMinutes - breakFromPre);
-  const postNetMinutes = Math.max(0, postGrossMinutes - breakFromPost);
+  if (
+    recordedOverlapPre !== null &&
+    recordedOverlapPost !== null &&
+    recordedDuration !== null &&
+    recordedDuration === breakMinutesDeductedOnce
+  ) {
+    breakFromPreMinutes = recordedOverlapPre;
+    breakFromPostMinutes = recordedOverlapPost;
+    breakAllocationSource = 'recorded_timing';
+    breakAllocationLabel = `Recorded break (${cfg.unpaidBreakStartTime}–${cfg.unpaidBreakEndTime})`;
+  } else if (allocationMethod === 'post_midnight_first') {
+    breakFromPostMinutes = Math.min(postGrossMinutes, breakMinutesDeductedOnce);
+    breakFromPreMinutes = Math.max(0, breakMinutesDeductedOnce - breakFromPostMinutes);
+  } else if (allocationMethod === 'proportional' && grossTotal > 0) {
+    const rawPre = Math.round((breakMinutesDeductedOnce * preGrossMinutes) / grossTotal);
+    breakFromPreMinutes = Math.min(preGrossMinutes, Math.max(0, rawPre));
+    breakFromPostMinutes = Math.min(
+      postGrossMinutes,
+      Math.max(0, breakMinutesDeductedOnce - breakFromPreMinutes)
+    );
+    // If post capped out, shift remainder back to pre
+    const remainder =
+      breakMinutesDeductedOnce - (breakFromPreMinutes + breakFromPostMinutes);
+    if (remainder > 0) {
+      breakFromPreMinutes = Math.min(preGrossMinutes, breakFromPreMinutes + remainder);
+    }
+  } else {
+    // pre_midnight_first (explicit default)
+    breakFromPreMinutes = Math.min(preGrossMinutes, breakMinutesDeductedOnce);
+    breakFromPostMinutes = Math.max(0, breakMinutesDeductedOnce - breakFromPreMinutes);
+  }
+
+  const preNetMinutes = Math.max(0, preGrossMinutes - breakFromPreMinutes);
+  const postNetMinutes = Math.max(0, postGrossMinutes - breakFromPostMinutes);
 
   return {
     crossesMidnight: true,
@@ -207,6 +307,10 @@ export function splitOvernightShiftMinutes(
     preGrossMinutes,
     postGrossMinutes,
     breakMinutesDeductedOnce,
+    breakFromPreMinutes,
+    breakFromPostMinutes,
+    breakAllocationSource,
+    breakAllocationLabel,
     preNetMinutes,
     postNetMinutes,
     totalNetMinutes: preNetMinutes + postNetMinutes,
@@ -762,6 +866,7 @@ export function calculatePeriodReport(params: {
   const paidLeaveOtMode = resolvePaidLeaveOtTreatment(settings);
   const unpaidLeaveOtMode = resolveUnpaidLeaveOtTreatment(settings);
   const overnightPolicy = resolveOvernightPhPolicy(settings);
+  const overnightBreakAllocation = resolveOvernightBreakAllocation(settings);
 
   const loadedMonthsSet = loadedMonthKeys ? new Set(loadedMonthKeys) : null;
   const includedStaff = staffList.filter((s) =>
@@ -1146,7 +1251,11 @@ export function calculatePeriodReport(params: {
         const cfg = configMap[ev.code];
         if (!cfg) continue;
 
-        const split = splitOvernightShiftMinutes(cfg, d.dateIso);
+        const split = splitOvernightShiftMinutes(
+          cfg,
+          d.dateIso,
+          overnightBreakAllocation
+        );
         if (!split) continue;
 
         const startHol = findApplicableHoliday(
@@ -1198,7 +1307,7 @@ export function calculatePeriodReport(params: {
         );
         ev.isPhWork = Boolean(startHol && split.preNetMinutes > 0 && nonPhPortion === 0);
 
-        const note = `Overnight split: ${formatMinutesAsHours(split.preNetMinutes)} hr on ${split.startDateIso} (${startHol ? 'PH' : 'non-PH'}) + ${formatMinutesAsHours(split.postNetMinutes)} hr on ${split.nextDateIso} (${nextHol ? 'PH' : 'non-PH'}); break ${formatMinutesAsHours(split.breakMinutesDeductedOnce)} hr deducted once.`;
+        const note = `Overnight split: ${formatMinutesAsHours(split.preNetMinutes)} hr on ${split.startDateIso} (${startHol ? 'PH' : 'non-PH'}) + ${formatMinutesAsHours(split.postNetMinutes)} hr on ${split.nextDateIso} (${nextHol ? 'PH' : 'non-PH'}); break ${formatMinutesAsHours(split.breakMinutesDeductedOnce)} hr deducted once [${split.breakAllocationLabel}: ${split.breakFromPreMinutes}m pre / ${split.breakFromPostMinutes}m post].`;
         pushOvernightNote(split.startDateIso, note);
         if (split.nextDateIso > period.endDate && ev.inPeriod && nextHol) {
           const boundaryMsg = `Overnight shift ${cfg.code} on ${split.startDateIso} spills ${formatMinutesAsHours(split.postNetMinutes)} hr into holiday ${split.nextDateIso} outside this reporting period.`;
@@ -1849,6 +1958,7 @@ export function getSnapshotDriftReasons(
       resolvePaidLeaveOtTreatment(s) !== resolvePaidLeaveOtTreatment(c) ||
       resolveUnpaidLeaveOtTreatment(s) !== resolveUnpaidLeaveOtTreatment(c) ||
       resolveOvernightPhPolicy(s) !== resolveOvernightPhPolicy(c) ||
+      resolveOvernightBreakAllocation(s) !== resolveOvernightBreakAllocation(c) ||
       s.defaultOutletRegion !== c.defaultOutletRegion ||
       s.monetaryEstimatesEnabled !== c.monetaryEstimatesEnabled ||
       s.hourlyRateDivisorDays !== c.hourlyRateDivisorDays ||

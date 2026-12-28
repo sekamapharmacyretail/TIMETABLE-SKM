@@ -18,6 +18,7 @@ import {
   CalculationSettings,
   DateScheduleOverride,
   LeaveCreditSource,
+  OvernightBreakAllocationMethod,
   OvernightPhPolicy,
   PaidLeaveOtTreatment,
   PeriodReportSnapshotSummary,
@@ -47,6 +48,7 @@ import {
   formatMinutesAsHours,
   hasSnapshotDrifted,
   hoursToMinutes,
+  resolveOvernightBreakAllocation,
   resolveOvernightPhPolicy,
   resolvePaidLeaveOtTreatment,
   resolveUnpaidLeaveOtTreatment,
@@ -664,6 +666,29 @@ export function ReportsView({
                 <option value="start_date_basis">Start-date basis (entire shift)</option>
                 <option value="split_by_actual_date">Split by actual calendar date</option>
               </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Overnight Break Allocation (Fallback)
+              </label>
+              <select
+                value={resolveOvernightBreakAllocation(settingsDraft)}
+                onChange={(e) =>
+                  setSettingsDraft((s) => ({
+                    ...s,
+                    overnightBreakAllocation: e.target
+                      .value as OvernightBreakAllocationMethod,
+                  }))
+                }
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
+              >
+                <option value="pre_midnight_first">Pre-midnight first (default)</option>
+                <option value="post_midnight_first">Post-midnight first</option>
+                <option value="proportional">Proportional to gross minutes</option>
+              </select>
+              <p className="mt-1 text-[10px] text-slate-500">
+                Used only when recorded break start/end times are not set on the shift code.
+              </p>
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">

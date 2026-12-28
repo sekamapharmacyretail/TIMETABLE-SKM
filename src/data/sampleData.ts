@@ -54,6 +54,7 @@ export const DEFAULT_CALCULATION_SETTINGS: CalculationSettings = {
   paidLeaveOtTreatment: 'reduces_requirement',
   unpaidLeaveOtTreatment: 'full_target_worked_only',
   overnightPhPolicy: 'start_date_basis',
+  overnightBreakAllocation: 'pre_midnight_first',
   monetaryEstimatesEnabled: false,
   hourlyRateDivisorDays: 26,
   hourlyRateDivisorHours: 8,

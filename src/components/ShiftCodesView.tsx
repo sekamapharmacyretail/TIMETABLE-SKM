@@ -60,6 +60,8 @@ export function ShiftCodesView({
     netWorkingHours: string;
     grossHours: string;
     unpaidBreakMins: string;
+    unpaidBreakStartTime: string;
+    unpaidBreakEndTime: string;
     startTime: string;
     endTime: string;
     isOvernight: boolean;
@@ -76,6 +78,8 @@ export function ShiftCodesView({
     netWorkingHours: '',
     grossHours: '',
     unpaidBreakMins: '',
+    unpaidBreakStartTime: '',
+    unpaidBreakEndTime: '',
     startTime: '',
     endTime: '',
     isOvernight: false,
@@ -122,6 +126,8 @@ export function ShiftCodesView({
         typeof cfg.unpaidBreakMinutes === 'number'
           ? String(cfg.unpaidBreakMinutes)
           : '',
+      unpaidBreakStartTime: cfg.unpaidBreakStartTime ?? '',
+      unpaidBreakEndTime: cfg.unpaidBreakEndTime ?? '',
       startTime: cfg.startTime ?? '',
       endTime: cfg.endTime ?? '',
       isOvernight: Boolean(cfg.isOvernight),
@@ -166,6 +172,8 @@ export function ShiftCodesView({
       netWorkingMinutes,
       grossMinutes,
       unpaidBreakMinutes,
+      unpaidBreakStartTime: draft.unpaidBreakStartTime.trim() || undefined,
+      unpaidBreakEndTime: draft.unpaidBreakEndTime.trim() || undefined,
       startTime: draft.startTime.trim() || undefined,
       endTime: draft.endTime.trim() || undefined,
       isOvernight: draft.isOvernight,
@@ -532,6 +540,40 @@ export function ShiftCodesView({
                     />
                     Overnight shift (wraps past midnight)
                   </label>
+                  {draft.isOvernight && (
+                    <div className="pt-1.5 space-y-1">
+                      <label className="block text-[10px] font-medium text-slate-600">
+                        Recorded Break Timing (optional, used before fallback policy)
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="time"
+                          value={draft.unpaidBreakStartTime}
+                          onChange={(e) =>
+                            setDraft((d) => ({
+                              ...d,
+                              unpaidBreakStartTime: e.target.value,
+                            }))
+                          }
+                          aria-label="Recorded break start time"
+                          className="w-full rounded-lg border border-slate-300 px-2 py-1 font-mono text-xs"
+                        />
+                        <span className="text-xs text-slate-400">–</span>
+                        <input
+                          type="time"
+                          value={draft.unpaidBreakEndTime}
+                          onChange={(e) =>
+                            setDraft((d) => ({
+                              ...d,
+                              unpaidBreakEndTime: e.target.value,
+                            }))
+                          }
+                          aria-label="Recorded break end time"
+                          className="w-full rounded-lg border border-slate-300 px-2 py-1 font-mono text-xs"
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
               </>
             )}
