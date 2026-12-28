@@ -28,6 +28,7 @@ import {
 import {
   bootstrapManagerWorkspaceIfNeeded,
   flagMonthApprovedReportsNeedsReview,
+  migrateLegacyMonthMetaIfNeeded,
   removeAuthorizedUser,
   resolveUserRole,
   saveMonthRemarksTransaction,
@@ -35,6 +36,7 @@ import {
   saveShiftCellTransaction,
   saveStaffMetaPatchTransaction,
   saveWorkspaceConfigTransaction,
+  stripPrivateFieldsFromStaff,
   TransactionConflictError,
   upsertAuthorizedUser,
   WorkspaceConfigPatch,
@@ -160,6 +162,28 @@ export default function App() {
   const [authorizedUsers, setAuthorizedUsers] = useState<AuthorizedUserEntry[]>(
     []
   );
+  // Manager-only separated sensitive documents (never subscribed to by staff accounts)
+  const [privatePayroll, setPrivatePayroll] = useState<{
+    staffSalaries: Record<string, number | null>;
+    balancingPeriods: BalancingPeriodException[];
+    dateScheduleOverrides: DateScheduleOverride[];
+    version: number;
+  }>({
+    staffSalaries: {},
+    balancingPeriods: [],
+    dateScheduleOverrides: [],
+    version: 0,
+  });
+  const [privateMonthMetaMap, setPrivateMonthMetaMap] = useState<
+    Record<
+      string,
+      {
+        staffMonthMeta: Record<string, StaffMonthMeta>;
+        monthRemarks: string;
+        version: number;
+      }
+    >
+  >({});
 
   // Sync month docs needed for the active period, Sun–Sat boundary weeks, and prior RL takenDate reconciliation
   const neededMonthKeys = useMemo(() => {
@@ -184,6 +208,55 @@ export default function App() {
       monthDocsMap[activeMetaMonthKey] ?? makeEmptyMonthDoc(activeMetaMonthKey),
     [monthDocsMap, activeMetaMonthKey]
   );
+
+  // Merged view for managers only; staff always get stripped roster-only state
+  const mergedConfigData = useMemo<WorkspaceConfigData>(() => {
+    if (serverRole !== 'manager') {
+      return {
+        ...configData,
+        staff: stripPrivateFieldsFromStaff(configData.staff),
+        balancingPeriods: [],
+        dateScheduleOverrides: [],
+      };
+    }
+    return {
+      ...configData,
+      staff: configData.staff.map((s) => {
+        const privSalary = privatePayroll.staffSalaries[s.id];
+        if (privSalary !== undefined) {
+          return { ...s, basicMonthlySalary: privSalary };
+        }
+        return s;
+      }),
+      balancingPeriods:
+        privatePayroll.balancingPeriods.length > 0
+          ? privatePayroll.balancingPeriods
+          : (configData.balancingPeriods ?? []),
+      dateScheduleOverrides:
+        privatePayroll.dateScheduleOverrides.length > 0
+          ? privatePayroll.dateScheduleOverrides
+          : (configData.dateScheduleOverrides ?? []),
+    };
+  }, [configData, privatePayroll, serverRole]);
+
+  const activePrivateMeta = useMemo(() => {
+    if (serverRole !== 'manager') {
+      return {
+        staffMonthMeta: {} as Record<string, StaffMonthMeta>,
+        monthRemarks: '',
+        version: 0,
+      };
+    }
+    const priv = privateMonthMetaMap[activeMetaMonthKey];
+    if (priv && (priv.version > 0 || Object.keys(priv.staffMonthMeta).length > 0 || priv.monthRemarks.length > 0)) {
+      return priv;
+    }
+    return {
+      staffMonthMeta: activeMonthData.staffMonthMeta,
+      monthRemarks: activeMonthData.monthRemarks,
+      version: priv?.version ?? 0,
+    };
+  }, [serverRole, privateMonthMetaMap, activeMetaMonthKey, activeMonthData]);
 
   const loadedMonthKeys = useMemo(
     () => Object.keys(monthDocsMap),
@@ -358,6 +431,98 @@ export default function App() {
     return () => unsub();
   }, [user, serverRole, workspaceReady]);
 
+  // Efficient listener 4 (Managers only): workspace/privatePayroll (salaries, balancing exceptions, schedule overrides)
+  useEffect(() => {
+    if (!user || serverRole !== 'manager' || !workspaceReady) return;
+
+    const unsub = onSnapshot(
+      doc(db, 'workspace', 'privatePayroll'),
+      (snap) => {
+        if (syncPausedRef.current) return;
+        if (snap.exists()) {
+          const d = snap.data();
+          setPrivatePayroll({
+            staffSalaries: (d.staffSalaries ?? {}) as Record<string, number | null>,
+            balancingPeriods: (d.balancingPeriods ?? []) as BalancingPeriodException[],
+            dateScheduleOverrides: (d.dateScheduleOverrides ?? []) as DateScheduleOverride[],
+            version: Number(d.version ?? 1),
+          });
+        }
+      },
+      (error) => {
+        try {
+          handleFirestoreError(
+            error,
+            OperationType.GET,
+            'workspace/privatePayroll'
+          );
+        } catch (err) {
+          setFatalError(err as Error);
+        }
+      }
+    );
+
+    return () => unsub();
+  }, [user, serverRole, workspaceReady]);
+
+  // Efficient listener 5 (Managers only): months/{monthKey}/private/meta (confidential remarks, lateness, overrides, snapshots, approvals)
+  useEffect(() => {
+    if (!user || serverRole !== 'manager' || !workspaceReady) return;
+    const keys = neededMonthKeysKey ? neededMonthKeysKey.split(',') : [];
+    const unsubs = keys.map((monthKey) =>
+      onSnapshot(
+        doc(db, 'months', monthKey, 'private', 'meta'),
+        (snap) => {
+          if (syncPausedRef.current) return;
+          if (snap.exists()) {
+            const d = snap.data();
+            setPrivateMonthMetaMap((prev) => ({
+              ...prev,
+              [monthKey]: {
+                staffMonthMeta: (d.staffMonthMeta ?? {}) as Record<string, StaffMonthMeta>,
+                monthRemarks: String(d.monthRemarks ?? ''),
+                version: Number(d.version ?? 1),
+              },
+            }));
+          } else {
+            setPrivateMonthMetaMap((prev) => ({
+              ...prev,
+              [monthKey]: { staffMonthMeta: {}, monthRemarks: '', version: 0 },
+            }));
+          }
+        },
+        (error) => {
+          try {
+            handleFirestoreError(
+              error,
+              OperationType.GET,
+              `months/${monthKey}/private/meta`
+            );
+          } catch (err) {
+            setFatalError(err as Error);
+          }
+        }
+      )
+    );
+
+    // One-time safe migration if any loaded shared month doc still holds legacy private meta
+    keys.forEach((monthKey) => {
+      const md = monthDocsMap[monthKey];
+      if (
+        md &&
+        (Object.keys(md.staffMonthMeta ?? {}).length > 0 ||
+          (md.monthRemarks ?? '').length > 0)
+      ) {
+        migrateLegacyMonthMetaIfNeeded(monthKey, user).catch(() => {});
+      }
+    });
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, serverRole, workspaceReady, neededMonthKeysKey]);
+
   const refreshLatestFromServer = async () => {
     setSyncPaused(false);
     syncPausedRef.current = false;
@@ -381,6 +546,38 @@ export default function App() {
         });
         return next;
       });
+      if (serverRole === 'manager') {
+        const [privPaySnap, ...privMetaSnaps] = await Promise.all([
+          getDoc(doc(db, 'workspace', 'privatePayroll')),
+          ...neededMonthKeys.map((mk) =>
+            getDoc(doc(db, 'months', mk, 'private', 'meta'))
+          ),
+        ]);
+        if (privPaySnap.exists()) {
+          const d = privPaySnap.data();
+          setPrivatePayroll({
+            staffSalaries: (d.staffSalaries ?? {}) as Record<string, number | null>,
+            balancingPeriods: (d.balancingPeriods ?? []) as BalancingPeriodException[],
+            dateScheduleOverrides: (d.dateScheduleOverrides ?? []) as DateScheduleOverride[],
+            version: Number(d.version ?? 1),
+          });
+        }
+        setPrivateMonthMetaMap((prev) => {
+          const next = { ...prev };
+          neededMonthKeys.forEach((mk, idx) => {
+            const snap = privMetaSnaps[idx];
+            if (snap.exists()) {
+              const d = snap.data();
+              next[mk] = {
+                staffMonthMeta: (d.staffMonthMeta ?? {}) as Record<string, StaffMonthMeta>,
+                monthRemarks: String(d.monthRemarks ?? ''),
+                version: Number(d.version ?? 1),
+              };
+            }
+          });
+          return next;
+        });
+      }
     } catch (err) {
       setFatalError(err as Error);
     }
@@ -609,7 +806,7 @@ export default function App() {
         monthKey: activeMetaMonthKey,
         staffId,
         patch,
-        expectedVersion: activeMonthData.version,
+        expectedVersion: activePrivateMeta.version,
         user,
       });
       if (result.mergedFromOtherPc) {
@@ -650,7 +847,7 @@ export default function App() {
 
   const handleUpdateMonthRemarks = async (newRemarks: string) => {
     if (!user || serverRole !== 'manager') return;
-    const localExpectedRemarks = activeMonthData.monthRemarks;
+    const localExpectedRemarks = activePrivateMeta.monthRemarks;
     setSyncNotice(null);
 
     try {
@@ -658,7 +855,7 @@ export default function App() {
         monthKey: activeMetaMonthKey,
         newRemarks,
         localExpectedRemarks,
-        expectedVersion: activeMonthData.version,
+        expectedVersion: activePrivateMeta.version,
         user,
       });
       if (result.mergedFromOtherPc) {
@@ -701,9 +898,10 @@ export default function App() {
     if (!user) return;
     let totalFlagged = 0;
     for (const mk of neededMonthKeys) {
+      const pm = privateMonthMetaMap[mk];
       const md = monthDocsMap[mk];
-      if (!md) continue;
-      const hasApproved = Object.values(md.staffMonthMeta ?? {}).some((m) => {
+      const metaMap = pm?.staffMonthMeta ?? md?.staffMonthMeta ?? {};
+      const hasApproved = Object.values(metaMap).some((m) => {
         if (m?.approval === 'Approved') return true;
         if (m?.periodApprovals) {
           return Object.values(m.periodApprovals).some(
@@ -802,13 +1000,13 @@ export default function App() {
   const handleAddStaff = (member: Omit<StaffMember, 'id'>) => {
     const newId = `staff-${Date.now()}`;
     saveConfigPatch(
-      { staff: [...configData.staff, { ...member, id: newId }] },
+      { staff: [...mergedConfigData.staff, { ...member, id: newId }] },
       'Staff List'
     );
   };
 
   const handleUpdateStaff = (id: string, patch: Partial<StaffMember>) => {
-    const nextStaff = configData.staff.map((s) =>
+    const nextStaff = mergedConfigData.staff.map((s) =>
       s.id === id ? { ...s, ...patch } : s
     );
     saveConfigPatch(
@@ -1189,20 +1387,34 @@ export default function App() {
               onSelectMonth={setSelectedMonth}
               period={period}
               onChangePeriod={setPeriod}
-              staff={configData.staff}
-              shiftConfigs={configData.shiftConfigs}
+              staff={
+                effectiveRole === 'manager'
+                  ? mergedConfigData.staff
+                  : stripPrivateFieldsFromStaff(mergedConfigData.staff)
+              }
+              shiftConfigs={mergedConfigData.shiftConfigs}
               schedulesByStaffAndIso={schedulesByStaffAndIso}
               loadedMonthKeys={loadedMonthKeys}
-              staffMonthMeta={activeMonthData.staffMonthMeta}
-              monthRemarks={activeMonthData.monthRemarks}
-              holidays={configData.holidays}
-              calculationSettings={
-                configData.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS
+              staffMonthMeta={
+                effectiveRole === 'manager' ? activePrivateMeta.staffMonthMeta : {}
               }
-              balancingPeriods={configData.balancingPeriods ?? []}
-              replacementLeaveLinks={configData.replacementLeaveLinks ?? []}
-              dateScheduleOverrides={configData.dateScheduleOverrides ?? []}
-              configVersion={configData.version}
+              monthRemarks={
+                effectiveRole === 'manager' ? activePrivateMeta.monthRemarks : ''
+              }
+              holidays={mergedConfigData.holidays}
+              calculationSettings={
+                mergedConfigData.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS
+              }
+              balancingPeriods={
+                effectiveRole === 'manager' ? (mergedConfigData.balancingPeriods ?? []) : []
+              }
+              replacementLeaveLinks={mergedConfigData.replacementLeaveLinks ?? []}
+              dateScheduleOverrides={
+                effectiveRole === 'manager'
+                  ? (mergedConfigData.dateScheduleOverrides ?? [])
+                  : []
+              }
+              configVersion={mergedConfigData.version}
               currentUserEmail={user.email ?? ''}
               role={effectiveRole}
               onAssignShift={handleAssignShift}
@@ -1220,7 +1432,7 @@ export default function App() {
 
           {activeTab === 'codes' && (
             <ShiftCodesView
-              shiftConfigs={configData.shiftConfigs}
+              shiftConfigs={mergedConfigData.shiftConfigs}
               role={effectiveRole}
               onUpdateShiftConfig={handleUpdateShiftConfig}
               onBulkUpdateShiftConfigs={handleBulkUpdateShiftConfigs}
@@ -1233,19 +1445,31 @@ export default function App() {
               onSelectMonth={setSelectedMonth}
               period={period}
               onChangePeriod={setPeriod}
-              staff={configData.staff}
-              shiftConfigs={configData.shiftConfigs}
+              staff={
+                effectiveRole === 'manager'
+                  ? mergedConfigData.staff
+                  : stripPrivateFieldsFromStaff(mergedConfigData.staff)
+              }
+              shiftConfigs={mergedConfigData.shiftConfigs}
               schedulesByStaffAndIso={schedulesByStaffAndIso}
               loadedMonthKeys={loadedMonthKeys}
-              staffMonthMeta={activeMonthData.staffMonthMeta}
-              holidays={configData.holidays}
-              calculationSettings={
-                configData.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS
+              staffMonthMeta={
+                effectiveRole === 'manager' ? activePrivateMeta.staffMonthMeta : {}
               }
-              balancingPeriods={configData.balancingPeriods ?? []}
-              replacementLeaveLinks={configData.replacementLeaveLinks ?? []}
-              dateScheduleOverrides={configData.dateScheduleOverrides ?? []}
-              configVersion={configData.version}
+              holidays={mergedConfigData.holidays}
+              calculationSettings={
+                mergedConfigData.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS
+              }
+              balancingPeriods={
+                effectiveRole === 'manager' ? (mergedConfigData.balancingPeriods ?? []) : []
+              }
+              replacementLeaveLinks={mergedConfigData.replacementLeaveLinks ?? []}
+              dateScheduleOverrides={
+                effectiveRole === 'manager'
+                  ? (mergedConfigData.dateScheduleOverrides ?? [])
+                  : []
+              }
+              configVersion={mergedConfigData.version}
               currentUserEmail={user.email ?? ''}
               role={effectiveRole}
               onUpdateStaffMetaPatch={handleUpdateStaffMetaPatch}
@@ -1258,7 +1482,11 @@ export default function App() {
 
           {activeTab === 'staff' && (
             <StaffView
-              staff={configData.staff}
+              staff={
+                effectiveRole === 'manager'
+                  ? mergedConfigData.staff
+                  : stripPrivateFieldsFromStaff(mergedConfigData.staff)
+              }
               role={effectiveRole}
               onAddStaff={handleAddStaff}
               onUpdateStaff={handleUpdateStaff}

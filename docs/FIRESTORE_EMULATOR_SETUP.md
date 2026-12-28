@@ -43,10 +43,11 @@ ALL_FIRESTORE_RULES_EMULATOR_TESTS_PASSED
 ## 4. What the Suite Verifies
 
 - **Unauthorised access:** Unauthenticated users, unverified emails, unlisted users, inactive users, and arbitrary collections are denied.
-- **Staff vs Manager RBAC:** Staff can read shared roster config/month docs and their own auth doc, but cannot read `workspace/accessDirectory` or another user's `authorizedUsers` doc, cannot escalate their role, and cannot write config or months.
-- **Cross-staff modifications & approval overrides:** Staff cannot modify another staff member's schedule, approve reports, or record an `approvalOverride`. Managers can update schedules/overrides when supplying exact `version + 1`, `request.time`, and valid schema fields.
-- **Schema & safety checks:** Invalid `overnightBreakAllocation` enum values are rejected; owner account deletion and manager self-deletion are denied; version-skipping writes are rejected.
+- **Staff privacy separation:** Staff can read ONLY `authorizedUsers/{ownKey}`, shared roster `workspace/config` (no salaries, balancing exceptions, or schedule overrides), and shared roster `months/{monthId}` (schedules only; `staffMonthMeta == {}`, `monthRemarks == ''`).
+- **Manager-only documents:** Staff are strictly denied from reading or writing `workspace/accessDirectory`, `workspace/privatePayroll` (salaries, balancing exceptions, schedule overrides), `months/{monthId}/private/meta` (confidential remarks, lateness, overrides, frozen snapshots, period approvals), and colleagues' `authorizedUsers` docs.
+- **Non-leakage guardrails:** Rules reject writes attempting to place `basicMonthlySalary` into `workspace/config.staff[0]`, non-empty `balancingPeriods`/`dateScheduleOverrides` into `workspace/config`, or non-empty `staffMonthMeta`/`monthRemarks` into shared `months/{monthId}`.
+- **Integrity & safety checks:** Staff cannot modify colleagues' schedules, approve reports, or record `approvalOverride`. Version-skipping writes, owner deletion, and manager self-deletion are denied.
 
-## 5. Security Review Note Before Production
+## 5. Remaining Privacy Consideration
 
-Currently `firestore.rules` permits approved `staff` accounts to **read** `months/{monthId}` so the team can view the shared roster. If you later require strict per-staff read privacy (preventing staff from reading colleagues' schedules or remarks), refactor monthly schedules into per-staff subcollections before opening staff accounts broadly.
+Approved `staff` accounts can read the shared team schedule roster (`months/{monthId}.schedules`), public shift codes, holidays, and non-salary staff profile details (`nickName`, `position`, `status`, `weeklyHours`, `outletRegion`, `scheduleTemplates`). Colleagues' salaries, monetary estimates, confidential remarks, lateness minutes, override reasons, and frozen approval snapshots are physically separated into manager-only documents.

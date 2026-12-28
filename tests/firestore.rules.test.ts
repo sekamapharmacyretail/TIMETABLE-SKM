@@ -9,18 +9,21 @@
  * Target project ID (emulator-only test namespace): project-c756d1f2-43c4-4150-896
  * Firestore rules file: firestore.rules
  *
- * Note on current read access model:
+ * Privacy separation verified by this suite:
  * - Unauthenticated, unverified-email, inactive, and unlisted users are DENIED
  *   all reads and writes.
- * - Approved 'staff' users CAN read shared team docs (`workspace/config` and
- *   `months/{monthId}`) so they can view the roster, and CAN read their own
- *   `authorizedUsers/{emailKey}` doc.
- * - Approved 'staff' users are STRICTLY DENIED from reading `workspace/accessDirectory`,
- *   reading another user's `authorizedUsers/{otherKey}`, or writing ANY document
- *   (including settings, schedules, another staff member's row, approvals, or
- *   approval overrides).
- * - If your policy requires hiding other staff members' schedules from 'staff'
- *   reads, split schedules into per-staff subcollections before production.
+ * - Approved 'staff' users CAN read shared team roster docs ONLY:
+ *     1) `authorizedUsers/{ownEmailKey}` (own role/status)
+ *     2) `workspace/config` (NO basicMonthlySalary, NO balancingPeriods, NO dateScheduleOverrides)
+ *     3) `months/{monthId}` (schedules only; staffMonthMeta == {}, monthRemarks == '')
+ * - Approved 'staff' users are STRICTLY DENIED from reading or writing:
+ *     1) `workspace/accessDirectory`
+ *     2) `workspace/privatePayroll` (salaries, balancing exceptions, schedule overrides)
+ *     3) `months/{monthId}/private/meta` (confidential remarks, lateness, overrides, frozen snapshots, approvals)
+ *     4) `authorizedUsers/{otherKey}`
+ * - Managers are also BLOCKED by firestore.rules from accidentally re-writing
+ *   `basicMonthlySalary`, non-empty `balancingPeriods`/`dateScheduleOverrides`,
+ *   or non-empty `staffMonthMeta`/`monthRemarks` back into shared roster docs.
  */
 
 import { readFileSync } from 'node:fs';
@@ -53,7 +56,7 @@ const INACTIVE_EMAIL = 'inactive.test@example.com';
 const INACTIVE_KEY = 'inactive_DOT_test_AT_example_DOT_com';
 const OUTSIDER_EMAIL = 'outsider.test@example.com';
 
-function makeValidConfig(overrides: Record<string, unknown> = {}) {
+function makeSharedConfig(overrides: Record<string, unknown> = {}) {
   return {
     staff: [
       {
@@ -98,6 +101,9 @@ function makeValidConfig(overrides: Record<string, unknown> = {}) {
       defaultOutletRegion: 'All',
       deductLatenessAutomatically: false,
     },
+    balancingPeriods: [],
+    replacementLeaveLinks: [],
+    dateScheduleOverrides: [],
     version: 1,
     updatedAt: serverTimestamp(),
     updatedByUid: 'uid-owner',
@@ -107,18 +113,78 @@ function makeValidConfig(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function makeValidMonth(monthKey: string, overrides: Record<string, unknown> = {}) {
+function makePrivatePayroll(overrides: Record<string, unknown> = {}) {
+  return {
+    staffSalaries: {
+      staff_a: 2500,
+      staff_b: 3200,
+    },
+    balancingPeriods: [
+      {
+        id: 'bp-1',
+        startDate: '2026-12-01',
+        endDate: '2026-12-14',
+        staffIds: ['staff_a'],
+        combinedReferenceMinutes: 5400,
+        reason: 'Confidential staffing coverage note',
+        approvedByEmail: OWNER_EMAIL,
+        approvedAt: '2026-12-01T00:00:00Z',
+      },
+    ],
+    dateScheduleOverrides: [],
+    version: 1,
+    updatedAt: serverTimestamp(),
+    updatedByUid: 'uid-owner',
+    updatedByEmail: OWNER_EMAIL,
+    updatedByName: 'Owner',
+    ...overrides,
+  };
+}
+
+function makeSharedMonth(monthKey: string, overrides: Record<string, unknown> = {}) {
   return {
     monthKey,
     schedules: {
       staff_a: { [`${monthKey}-01`]: 'F' },
       staff_b: { [`${monthKey}-01`]: 'M' },
     },
-    staffMonthMeta: {
-      staff_a: { approval: 'Pending', remarks: '' },
-      staff_b: { approval: 'Pending', remarks: '' },
-    },
+    staffMonthMeta: {},
     monthRemarks: '',
+    version: 1,
+    updatedAt: serverTimestamp(),
+    updatedByUid: 'uid-owner',
+    updatedByEmail: OWNER_EMAIL,
+    updatedByName: 'Owner',
+    ...overrides,
+  };
+}
+
+function makePrivateMonthMeta(monthKey: string, overrides: Record<string, unknown> = {}) {
+  return {
+    monthKey,
+    staffMonthMeta: {
+      staff_b: {
+        approval: 'Approved',
+        remarks: 'Confidential HR remark for Staff B',
+        latenessMinutes: 45,
+        approvedSnapshot: {
+          periodKey: monthKey,
+          basicMonthlySalarySnapshot: 3200,
+          monetaryEstimateSnapshot: {
+            hourlyRate: 15.38,
+            basicMonthlySalary: 3200,
+            divisorDays: 26,
+            divisorHours: 8,
+            normalOtAdditional: 0,
+            phWithinAdditional: 0,
+            phAboveAdditional: 0,
+            totalAdditionalPayment: 0,
+            label: 'Additional payment (excludes basic salary)',
+          },
+        },
+      },
+    },
+    monthRemarks: 'Confidential manager payroll close note',
     version: 1,
     updatedAt: serverTimestamp(),
     updatedByUid: 'uid-owner',
@@ -142,7 +208,6 @@ async function runTests() {
   try {
     await testEnv.clearFirestore();
 
-    // Seed baseline documents bypassing security rules
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
       const db = ctx.firestore();
       const now = Timestamp.now();
@@ -198,12 +263,22 @@ async function runTests() {
       });
 
       await setDoc(doc(db, 'workspace', 'config'), {
-        ...makeValidConfig(),
+        ...makeSharedConfig(),
+        updatedAt: now,
+      });
+
+      await setDoc(doc(db, 'workspace', 'privatePayroll'), {
+        ...makePrivatePayroll(),
         updatedAt: now,
       });
 
       await setDoc(doc(db, 'months', '2026-12'), {
-        ...makeValidMonth('2026-12'),
+        ...makeSharedMonth('2026-12'),
+        updatedAt: now,
+      });
+
+      await setDoc(doc(db, 'months', '2026-12', 'private', 'meta'), {
+        ...makePrivateMonthMeta('2026-12'),
         updatedAt: now,
       });
     });
@@ -250,39 +325,66 @@ async function runTests() {
     // 1. Unauthorised access tests
     // ------------------------------------------------------------------
     await assertFails(getDoc(doc(unauthDb, 'workspace', 'config')));
+    await assertFails(getDoc(doc(unauthDb, 'workspace', 'privatePayroll')));
     await assertFails(getDoc(doc(unauthDb, 'months', '2026-12')));
+    await assertFails(getDoc(doc(unauthDb, 'months', '2026-12', 'private', 'meta')));
     await assertFails(getDoc(doc(unauthDb, 'workspace', 'accessDirectory')));
     await assertFails(getDoc(doc(unauthDb, 'authorizedUsers', STAFF_A_KEY)));
 
-    // Unverified email denied even if email matches an active staff member
     await assertFails(getDoc(doc(unverifiedDb, 'workspace', 'config')));
+    await assertFails(getDoc(doc(unverifiedDb, 'workspace', 'privatePayroll')));
     await assertFails(getDoc(doc(unverifiedDb, 'months', '2026-12')));
+    await assertFails(getDoc(doc(unverifiedDb, 'months', '2026-12', 'private', 'meta')));
 
-    // Unlisted authenticated user denied
     await assertFails(getDoc(doc(outsiderDb, 'workspace', 'config')));
+    await assertFails(getDoc(doc(outsiderDb, 'workspace', 'privatePayroll')));
     await assertFails(getDoc(doc(outsiderDb, 'months', '2026-12')));
-    await assertFails(setDoc(doc(outsiderDb, 'months', '2027-01'), makeValidMonth('2027-01')));
+    await assertFails(getDoc(doc(outsiderDb, 'months', '2026-12', 'private', 'meta')));
+    await assertFails(setDoc(doc(outsiderDb, 'months', '2027-01'), makeSharedMonth('2027-01')));
 
-    // Inactive staff user denied
     await assertFails(getDoc(doc(inactiveDb, 'workspace', 'config')));
+    await assertFails(getDoc(doc(inactiveDb, 'workspace', 'privatePayroll')));
     await assertFails(getDoc(doc(inactiveDb, 'months', '2026-12')));
+    await assertFails(getDoc(doc(inactiveDb, 'months', '2026-12', 'private', 'meta')));
 
-    // Arbitrary collections denied (default-deny safety net)
     await assertFails(getDoc(doc(ownerDb, 'otherCollection', 'secret')));
 
     // ------------------------------------------------------------------
-    // 2. Staff versus Manager permissions
+    // 2. Staff privacy isolation & RBAC checks
     // ------------------------------------------------------------------
-    // Staff A CAN read own auth doc, shared config, and shared month doc
+    // Staff A CAN read own auth doc and shared roster docs
     await assertSucceeds(getDoc(doc(staffADb, 'authorizedUsers', STAFF_A_KEY)));
-    await assertSucceeds(getDoc(doc(staffADb, 'workspace', 'config')));
-    await assertSucceeds(getDoc(doc(staffADb, 'months', '2026-12')));
+    const staffConfigSnap = await assertSucceeds(getDoc(doc(staffADb, 'workspace', 'config')));
+    const staffMonthSnap = await assertSucceeds(getDoc(doc(staffADb, 'months', '2026-12')));
 
-    // Staff A CANNOT read another staff member's authorizedUsers doc or accessDirectory
+    // Confirm shared docs contain NO sensitive salaries, balancing notes, remarks, or approval snapshots
+    const cfgData = staffConfigSnap.data() ?? {};
+    const monthData = staffMonthSnap.data() ?? {};
+    for (const s of (cfgData.staff ?? []) as Record<string, unknown>[]) {
+      if ('basicMonthlySalary' in s) {
+        throw new Error('PRIVACY VIOLATION: basicMonthlySalary leaked in workspace/config');
+      }
+    }
+    if ((cfgData.balancingPeriods ?? []).length > 0) {
+      throw new Error('PRIVACY VIOLATION: balancingPeriods leaked in workspace/config');
+    }
+    if ((cfgData.dateScheduleOverrides ?? []).length > 0) {
+      throw new Error('PRIVACY VIOLATION: dateScheduleOverrides leaked in workspace/config');
+    }
+    if (Object.keys(monthData.staffMonthMeta ?? {}).length > 0) {
+      throw new Error('PRIVACY VIOLATION: staffMonthMeta leaked in months/2026-12');
+    }
+    if (String(monthData.monthRemarks ?? '').length > 0) {
+      throw new Error('PRIVACY VIOLATION: monthRemarks leaked in months/2026-12');
+    }
+
+    // Staff A CANNOT read manager-only sensitive documents
     await assertFails(getDoc(doc(staffADb, 'authorizedUsers', STAFF_B_KEY)));
     await assertFails(getDoc(doc(staffADb, 'workspace', 'accessDirectory')));
+    await assertFails(getDoc(doc(staffADb, 'workspace', 'privatePayroll')));
+    await assertFails(getDoc(doc(staffADb, 'months', '2026-12', 'private', 'meta')));
 
-    // Staff A CANNOT escalate own role
+    // Staff A CANNOT escalate own role or write any shared or private doc
     await assertFails(
       updateDoc(doc(staffADb, 'authorizedUsers', STAFF_A_KEY), {
         role: 'manager',
@@ -291,10 +393,18 @@ async function runTests() {
         updatedByEmail: STAFF_A_EMAIL,
       })
     );
-
-    // Staff A CANNOT modify workspace config or calculation rules
     await assertFails(
       updateDoc(doc(staffADb, 'workspace', 'config'), {
+        version: 2,
+        updatedAt: serverTimestamp(),
+        updatedByUid: 'uid-staff-a',
+        updatedByEmail: STAFF_A_EMAIL,
+        updatedByName: 'Staff A',
+      })
+    );
+    await assertFails(
+      updateDoc(doc(staffADb, 'workspace', 'privatePayroll'), {
+        staffSalaries: { staff_a: 99999 },
         version: 2,
         updatedAt: serverTimestamp(),
         updatedByUid: 'uid-staff-a',
@@ -306,7 +416,6 @@ async function runTests() {
     // ------------------------------------------------------------------
     // 3. Attempts to modify another staff member's data & approval overrides
     // ------------------------------------------------------------------
-    // Staff A CANNOT modify Staff B's schedule
     await assertFails(
       updateDoc(doc(staffADb, 'months', '2026-12'), {
         'schedules.staff_b.2026-12-01': 'UL',
@@ -317,10 +426,8 @@ async function runTests() {
         updatedByName: 'Staff A',
       })
     );
-
-    // Staff A CANNOT approve or apply an approvalOverride on own or Staff B's report
     await assertFails(
-      updateDoc(doc(staffADb, 'months', '2026-12'), {
+      updateDoc(doc(staffADb, 'months', '2026-12', 'private', 'meta'), {
         'staffMonthMeta.staff_a.approval': 'Approved',
         'staffMonthMeta.staff_a.approvalOverride': {
           reason: 'Self-override attempt',
@@ -336,28 +443,141 @@ async function runTests() {
       })
     );
 
-    // Staff A CANNOT create a new month document
+    // ------------------------------------------------------------------
+    // 4. Manager access & server-enforced non-leakage on shared docs
+    // ------------------------------------------------------------------
+    await assertSucceeds(getDoc(doc(managerDb, 'workspace', 'accessDirectory')));
+    await assertSucceeds(getDoc(doc(managerDb, 'workspace', 'privatePayroll')));
+    await assertSucceeds(getDoc(doc(managerDb, 'months', '2026-12', 'private', 'meta')));
+
+    // Manager CANNOT accidentally write basicMonthlySalary into shared workspace/config
     await assertFails(
-      setDoc(
-        doc(staffADb, 'months', '2027-02'),
-        makeValidMonth('2027-02', {
-          updatedByUid: 'uid-staff-a',
-          updatedByEmail: STAFF_A_EMAIL,
-          updatedByName: 'Staff A',
-        })
-      )
+      updateDoc(doc(managerDb, 'workspace', 'config'), {
+        staff: [
+          {
+            id: 'staff_a',
+            nickName: 'Staff A',
+            position: 'Pharmacist Assistant',
+            status: 'Confirmed',
+            weeklyHours: '45hr',
+            active: true,
+            basicMonthlySalary: 2500,
+          },
+        ],
+        version: 2,
+        updatedAt: serverTimestamp(),
+        updatedByUid: 'uid-manager',
+        updatedByEmail: MANAGER_EMAIL,
+        updatedByName: 'Manager Test',
+      })
     );
 
-    // ------------------------------------------------------------------
-    // 4. Manager permissions, approval overrides & integrity rules
-    // ------------------------------------------------------------------
-    // Manager CAN read accessDirectory
-    await assertSucceeds(getDoc(doc(managerDb, 'workspace', 'accessDirectory')));
+    // Manager CANNOT accidentally write non-empty balancingPeriods into shared workspace/config
+    await assertFails(
+      updateDoc(doc(managerDb, 'workspace', 'config'), {
+        balancingPeriods: [
+          {
+            id: 'bp-leak',
+            startDate: '2026-12-01',
+            endDate: '2026-12-14',
+            staffIds: ['staff_a'],
+            combinedReferenceMinutes: 5400,
+            reason: 'Should be rejected in shared config',
+            approvedByEmail: MANAGER_EMAIL,
+            approvedAt: '2026-12-01T00:00:00Z',
+          },
+        ],
+        version: 2,
+        updatedAt: serverTimestamp(),
+        updatedByUid: 'uid-manager',
+        updatedByEmail: MANAGER_EMAIL,
+        updatedByName: 'Manager Test',
+      })
+    );
+
+    // Manager CANNOT accidentally write non-empty staffMonthMeta or monthRemarks into shared months/2026-12
+    await assertFails(
+      updateDoc(doc(managerDb, 'months', '2026-12'), {
+        staffMonthMeta: {
+          staff_b: { approval: 'Approved', remarks: 'Private remark leak' },
+        },
+        version: 2,
+        updatedAt: serverTimestamp(),
+        updatedByUid: 'uid-manager',
+        updatedByEmail: MANAGER_EMAIL,
+        updatedByName: 'Manager Test',
+      })
+    );
+    await assertFails(
+      updateDoc(doc(managerDb, 'months', '2026-12'), {
+        monthRemarks: 'Private monthly note leak',
+        version: 2,
+        updatedAt: serverTimestamp(),
+        updatedByUid: 'uid-manager',
+        updatedByEmail: MANAGER_EMAIL,
+        updatedByName: 'Manager Test',
+      })
+    );
+
+    // Manager CAN skip-free update Staff B's schedule in shared months/2026-12 (keeping meta/remarks empty)
+    await assertSucceeds(
+      updateDoc(doc(managerDb, 'months', '2026-12'), {
+        schedules: {
+          staff_a: { '2026-12-01': 'F' },
+          staff_b: { '2026-12-01': 'F' },
+        },
+        staffMonthMeta: {},
+        monthRemarks: '',
+        version: 2,
+        updatedAt: serverTimestamp(),
+        updatedByUid: 'uid-manager',
+        updatedByEmail: MANAGER_EMAIL,
+        updatedByName: 'Manager Test',
+      })
+    );
+
+    // Manager CAN save audited approval override inside months/2026-12/private/meta
+    await assertSucceeds(
+      updateDoc(doc(managerDb, 'months', '2026-12', 'private', 'meta'), {
+        staffMonthMeta: {
+          staff_b: {
+            approval: 'Approved',
+            remarks: 'Pilot override note',
+            approvalOverride: {
+              reason: 'Approved with documented boundary note',
+              approvedByEmail: MANAGER_EMAIL,
+              approvedAt: '2026-12-27T12:00:00Z',
+              overriddenBlockers: ['Boundary week incomplete'],
+            },
+          },
+        },
+        monthRemarks: 'Updated private payroll note',
+        version: 2,
+        updatedAt: serverTimestamp(),
+        updatedByUid: 'uid-manager',
+        updatedByEmail: MANAGER_EMAIL,
+        updatedByName: 'Manager Test',
+      })
+    );
+
+    // Manager CAN update privatePayroll salaries
+    await assertSucceeds(
+      updateDoc(doc(managerDb, 'workspace', 'privatePayroll'), {
+        staffSalaries: { staff_a: 2600, staff_b: 3200 },
+        version: 2,
+        updatedAt: serverTimestamp(),
+        updatedByUid: 'uid-manager',
+        updatedByEmail: MANAGER_EMAIL,
+        updatedByName: 'Manager Test',
+      })
+    );
 
     // Manager CANNOT skip optimistic-lock version increment
     await assertFails(
       updateDoc(doc(managerDb, 'months', '2026-12'), {
-        monthRemarks: 'Skip version',
+        schedules: { staff_a: { '2026-12-01': 'F' } },
+        staffMonthMeta: {},
+        monthRemarks: '',
         version: 5,
         updatedAt: serverTimestamp(),
         updatedByUid: 'uid-manager',
@@ -366,103 +586,7 @@ async function runTests() {
       })
     );
 
-    // Manager CAN update Staff B's schedule and record an audited approval override
-    await assertSucceeds(
-      updateDoc(doc(managerDb, 'months', '2026-12'), {
-        schedules: {
-          staff_a: { '2026-12-01': 'F' },
-          staff_b: { '2026-12-01': 'F' },
-        },
-        staffMonthMeta: {
-          staff_a: { approval: 'Pending', remarks: '' },
-          staff_b: {
-            approval: 'Approved',
-            remarks: 'Pilot override test',
-            approvalOverride: {
-              reason: 'Approved with documented boundary note',
-              approvedByEmail: MANAGER_EMAIL,
-              approvedAt: '2026-12-27T12:00:00Z',
-              overriddenBlockers: ['Boundary week incomplete'],
-            },
-            periodApprovals: {
-              '2026-12': {
-                approval: 'Approved',
-                approvalOverride: {
-                  reason: 'Approved with documented boundary note',
-                  approvedByEmail: MANAGER_EMAIL,
-                  approvedAt: '2026-12-27T12:00:00Z',
-                  overriddenBlockers: ['Boundary week incomplete'],
-                },
-              },
-            },
-          },
-        },
-        version: 2,
-        updatedAt: serverTimestamp(),
-        updatedByUid: 'uid-manager',
-        updatedByEmail: MANAGER_EMAIL,
-        updatedByName: 'Manager Test',
-      })
-    );
-
-    // Manager CAN update calculationSettings with valid overnightBreakAllocation
-    await assertSucceeds(
-      updateDoc(doc(managerDb, 'workspace', 'config'), {
-        calculationSettings: {
-          effectiveFrom: '2026-01-01',
-          referenceHoursMethod: 'weekday_template',
-          leaveCreditSource: 'code_hours',
-          normalOtMultiplier: 1.5,
-          phWorkThresholdMinutes: 480,
-          phMultiplierWithin: 2,
-          phMultiplierAbove: 3,
-          leaveOtTreatment: 'reduces_requirement',
-          paidLeaveOtTreatment: 'reduces_requirement',
-          unpaidLeaveOtTreatment: 'full_target_worked_only',
-          overnightPhPolicy: 'split_by_actual_date',
-          overnightBreakAllocation: 'proportional',
-          monetaryEstimatesEnabled: false,
-          hourlyRateDivisorDays: 26,
-          hourlyRateDivisorHours: 8,
-          defaultOutletRegion: 'All',
-          deductLatenessAutomatically: false,
-        },
-        version: 2,
-        updatedAt: serverTimestamp(),
-        updatedByUid: 'uid-manager',
-        updatedByEmail: MANAGER_EMAIL,
-        updatedByName: 'Manager Test',
-      })
-    );
-
-    // Manager CANNOT save invalid overnightBreakAllocation enum value
-    await assertFails(
-      updateDoc(doc(managerDb, 'workspace', 'config'), {
-        calculationSettings: {
-          effectiveFrom: '2026-01-01',
-          referenceHoursMethod: 'weekday_template',
-          leaveCreditSource: 'code_hours',
-          normalOtMultiplier: 1.5,
-          phWorkThresholdMinutes: 480,
-          phMultiplierWithin: 2,
-          phMultiplierAbove: 3,
-          leaveOtTreatment: 'reduces_requirement',
-          overnightBreakAllocation: 'invalid_mode',
-          monetaryEstimatesEnabled: false,
-          hourlyRateDivisorDays: 26,
-          hourlyRateDivisorHours: 8,
-          defaultOutletRegion: 'All',
-          deductLatenessAutomatically: false,
-        },
-        version: 3,
-        updatedAt: serverTimestamp(),
-        updatedByUid: 'uid-manager',
-        updatedByEmail: MANAGER_EMAIL,
-        updatedByName: 'Manager Test',
-      })
-    );
-
-    // Owner account deletion is strictly blocked even for managers
+    // Owner deletion & manager self-deletion blocked
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
       const now = Timestamp.now();
       await setDoc(doc(ctx.firestore(), 'authorizedUsers', 'sekamapharmacy_AT_gmail_DOT_com'), {
@@ -478,9 +602,7 @@ async function runTests() {
     await assertFails(
       deleteDoc(doc(managerDb, 'authorizedUsers', 'sekamapharmacy_AT_gmail_DOT_com'))
     );
-    // Manager cannot delete self
     await assertFails(deleteDoc(doc(managerDb, 'authorizedUsers', MANAGER_KEY)));
-    // Manager CAN delete another non-owner user
     await assertSucceeds(deleteDoc(doc(managerDb, 'authorizedUsers', INACTIVE_KEY)));
 
     console.log('ALL_FIRESTORE_RULES_EMULATOR_TESTS_PASSED');

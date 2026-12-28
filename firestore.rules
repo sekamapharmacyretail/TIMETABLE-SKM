@@ -205,7 +205,8 @@ service cloud.firestore {
         data.staff is list && data.staff.size() <= 60 &&
         (data.staff.size() == 0 || (
           data.staff[0] is map &&
-          data.staff[0].keys().hasAll(['id', 'nickName', 'position', 'status', 'weeklyHours', 'active'])
+          data.staff[0].keys().hasAll(['id', 'nickName', 'position', 'status', 'weeklyHours', 'active']) &&
+          !('basicMonthlySalary' in data.staff[0])
         )) &&
         data.shiftConfigs is list && data.shiftConfigs.size() <= 40 &&
         (data.shiftConfigs.size() == 0 || (
@@ -225,11 +226,7 @@ service cloud.firestore {
         )) &&
         (!('balancingPeriods' in data) || (
           data.balancingPeriods is list &&
-          data.balancingPeriods.size() <= 50 &&
-          (data.balancingPeriods.size() == 0 || (
-            data.balancingPeriods[0] is map &&
-            data.balancingPeriods[0].keys().hasAll(['id', 'startDate', 'endDate', 'staffIds', 'combinedReferenceMinutes', 'reason', 'approvedByEmail', 'approvedAt'])
-          ))
+          data.balancingPeriods.size() == 0
         )) &&
         (!('replacementLeaveLinks' in data) || (
           data.replacementLeaveLinks is list &&
@@ -241,12 +238,81 @@ service cloud.firestore {
         )) &&
         (!('dateScheduleOverrides' in data) || (
           data.dateScheduleOverrides is list &&
-          data.dateScheduleOverrides.size() <= 200 &&
-          (data.dateScheduleOverrides.size() == 0 || (
-            data.dateScheduleOverrides[0] is map &&
-            data.dateScheduleOverrides[0].keys().hasAll(['id', 'staffId', 'date', 'scheduledMinutes', 'reason', 'approvedByEmail', 'approvedAt'])
-          ))
+          data.dateScheduleOverrides.size() == 0
         )) &&
+        data.version is int && data.version >= 1 &&
+        data.updatedAt is timestamp &&
+        data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128 &&
+        data.updatedByEmail is string && data.updatedByEmail.size() >= 3 && data.updatedByEmail.size() <= 160 &&
+        data.updatedByName is string && data.updatedByName.size() <= 120;
+    }
+
+    function isValidPrivatePayroll(data) {
+      return data.keys().hasAll([
+          'staffSalaries',
+          'balancingPeriods',
+          'dateScheduleOverrides',
+          'version',
+          'updatedAt',
+          'updatedByUid',
+          'updatedByEmail',
+          'updatedByName'
+        ]) &&
+        data.keys().hasOnly([
+          'staffSalaries',
+          'balancingPeriods',
+          'dateScheduleOverrides',
+          'version',
+          'updatedAt',
+          'updatedByUid',
+          'updatedByEmail',
+          'updatedByName'
+        ]) &&
+        data.staffSalaries is map && data.staffSalaries.keys().size() <= 60 &&
+        data.balancingPeriods is list && data.balancingPeriods.size() <= 50 &&
+        (data.balancingPeriods.size() == 0 || (
+          data.balancingPeriods[0] is map &&
+          data.balancingPeriods[0].keys().hasAll(['id', 'startDate', 'endDate', 'staffIds', 'combinedReferenceMinutes', 'reason', 'approvedByEmail', 'approvedAt'])
+        )) &&
+        data.dateScheduleOverrides is list && data.dateScheduleOverrides.size() <= 200 &&
+        (data.dateScheduleOverrides.size() == 0 || (
+          data.dateScheduleOverrides[0] is map &&
+          data.dateScheduleOverrides[0].keys().hasAll(['id', 'staffId', 'date', 'scheduledMinutes', 'reason', 'approvedByEmail', 'approvedAt'])
+        )) &&
+        data.version is int && data.version >= 1 &&
+        data.updatedAt is timestamp &&
+        data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128 &&
+        data.updatedByEmail is string && data.updatedByEmail.size() >= 3 && data.updatedByEmail.size() <= 160 &&
+        data.updatedByName is string && data.updatedByName.size() <= 120;
+    }
+
+    function isValidMonthPrivateMeta(data, monthId) {
+      return data.keys().hasAll([
+          'monthKey',
+          'staffMonthMeta',
+          'monthRemarks',
+          'version',
+          'updatedAt',
+          'updatedByUid',
+          'updatedByEmail',
+          'updatedByName'
+        ]) &&
+        data.keys().hasOnly([
+          'monthKey',
+          'staffMonthMeta',
+          'monthRemarks',
+          'version',
+          'updatedAt',
+          'updatedByUid',
+          'updatedByEmail',
+          'updatedByName'
+        ]) &&
+        data.monthKey is string &&
+        data.monthKey == monthId &&
+        data.monthKey.size() == 7 &&
+        data.monthKey.matches('^[0-9]{4}-[0-9]{2}$') &&
+        data.staffMonthMeta is map && data.staffMonthMeta.keys().size() <= 60 &&
+        data.monthRemarks is string && data.monthRemarks.size() <= 2000 &&
         data.version is int && data.version >= 1 &&
         data.updatedAt is timestamp &&
         data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128 &&
@@ -282,8 +348,8 @@ service cloud.firestore {
         data.monthKey.size() == 7 &&
         data.monthKey.matches('^[0-9]{4}-[0-9]{2}$') &&
         data.schedules is map && data.schedules.keys().size() <= 60 &&
-        data.staffMonthMeta is map && data.staffMonthMeta.keys().size() <= 60 &&
-        data.monthRemarks is string && data.monthRemarks.size() <= 2000 &&
+        data.staffMonthMeta is map && data.staffMonthMeta.keys().size() == 0 &&
+        data.monthRemarks is string && data.monthRemarks.size() == 0 &&
         data.version is int && data.version >= 1 &&
         data.updatedAt is timestamp &&
         data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128 &&
@@ -391,7 +457,34 @@ service cloud.firestore {
         ]);
     }
 
-    // Monthly timetable documents with server-enforced version increment
+    // Manager-only private payroll & exception records (salaries, balancing exceptions, schedule overrides)
+    match /workspace/privatePayroll {
+      allow get: if isManager();
+
+      allow create: if isManager() &&
+        isValidPrivatePayroll(incoming()) &&
+        incoming().version == 1 &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedByUid == request.auth.uid;
+
+      allow update: if isManager() &&
+        isValidPrivatePayroll(incoming()) &&
+        incoming().version == existing().version + 1 &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'staffSalaries',
+          'balancingPeriods',
+          'dateScheduleOverrides',
+          'version',
+          'updatedAt',
+          'updatedByUid',
+          'updatedByEmail',
+          'updatedByName'
+        ]);
+    }
+
+    // Monthly timetable documents (shared team roster only; private meta moved to /private/meta)
     match /months/{monthId} {
       allow get: if isValidId(monthId) && isApprovedUser();
 
@@ -419,6 +512,35 @@ service cloud.firestore {
           'updatedByEmail',
           'updatedByName'
         ]);
+
+      // Manager-only private monthly metadata (remarks, lateness, overrides, frozen snapshots, period approvals)
+      match /private/meta {
+        allow get: if isValidId(monthId) && isManager();
+
+        allow create: if isManager() &&
+          isValidId(monthId) &&
+          isValidMonthPrivateMeta(incoming(), monthId) &&
+          incoming().version == 1 &&
+          incoming().updatedAt == request.time &&
+          incoming().updatedByUid == request.auth.uid;
+
+        allow update: if isManager() &&
+          isValidId(monthId) &&
+          isValidMonthPrivateMeta(incoming(), monthId) &&
+          incoming().monthKey == existing().monthKey &&
+          incoming().version == existing().version + 1 &&
+          incoming().updatedAt == request.time &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'staffMonthMeta',
+            'monthRemarks',
+            'version',
+            'updatedAt',
+            'updatedByUid',
+            'updatedByEmail',
+            'updatedByName'
+          ]);
+      }
     }
   }
 }

@@ -99,6 +99,199 @@ export async function resolveUserRole(user: User): Promise<{
   }
 }
 
+export function stripPrivateFieldsFromStaff(staffList: StaffMember[]): StaffMember[] {
+  return staffList.map((member) => {
+    const clean: StaffMember = { ...member };
+    delete clean.basicMonthlySalary;
+    return clean;
+  });
+}
+
+function extractStaffSalaries(staffList: StaffMember[]): Record<string, number | null> {
+  const salaries: Record<string, number | null> = {};
+  for (const s of staffList) {
+    if (s.basicMonthlySalary !== undefined) {
+      salaries[s.id] = s.basicMonthlySalary;
+    }
+  }
+  return salaries;
+}
+
+/**
+ * Safely migrates legacy private fields from shared workspace/config into
+ * manager-only workspace/privatePayroll inside a single atomic transaction.
+ * Zero data loss: copies to privatePayroll before stripping from config.
+ */
+export async function migrateLegacyWorkspaceConfigIfNeeded(user: User): Promise<boolean> {
+  const email = user.email?.trim().toLowerCase() ?? '';
+  const displayName = user.displayName || email;
+  const configRef = doc(db, 'workspace', 'config');
+  const privateRef = doc(db, 'workspace', 'privatePayroll');
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      const [cfgSnap, privSnap] = await Promise.all([
+        tx.get(configRef),
+        tx.get(privateRef),
+      ]);
+      if (!cfgSnap.exists()) return false;
+
+      const cfg = cfgSnap.data();
+      const rawStaff = (cfg.staff ?? []) as StaffMember[];
+      const hasLegacySalaries = rawStaff.some((s) => 'basicMonthlySalary' in s);
+      const legacyBalancing = (cfg.balancingPeriods ?? []) as BalancingPeriodException[];
+      const legacyOverrides = (cfg.dateScheduleOverrides ?? []) as DateScheduleOverride[];
+
+      if (
+        !hasLegacySalaries &&
+        legacyBalancing.length === 0 &&
+        legacyOverrides.length === 0
+      ) {
+        return false;
+      }
+
+      const existingPriv = privSnap.exists() ? privSnap.data() : null;
+      const mergedSalaries: Record<string, number | null> = {
+        ...((existingPriv?.staffSalaries ?? {}) as Record<string, number | null>),
+        ...extractStaffSalaries(rawStaff),
+      };
+      const mergedBalancing =
+        legacyBalancing.length > 0 &&
+        (!existingPriv || ((existingPriv.balancingPeriods ?? []) as BalancingPeriodException[]).length === 0)
+          ? legacyBalancing
+          : ((existingPriv?.balancingPeriods ?? []) as BalancingPeriodException[]);
+      const mergedOverrides =
+        legacyOverrides.length > 0 &&
+        (!existingPriv || ((existingPriv.dateScheduleOverrides ?? []) as DateScheduleOverride[]).length === 0)
+          ? legacyOverrides
+          : ((existingPriv?.dateScheduleOverrides ?? []) as DateScheduleOverride[]);
+
+      if (privSnap.exists()) {
+        tx.update(privateRef, {
+          staffSalaries: mergedSalaries,
+          balancingPeriods: mergedBalancing,
+          dateScheduleOverrides: mergedOverrides,
+          version: Number(privSnap.data().version ?? 1) + 1,
+          updatedAt: serverTimestamp(),
+          updatedByUid: user.uid,
+          updatedByEmail: email,
+          updatedByName: displayName,
+        });
+      } else {
+        tx.set(privateRef, {
+          staffSalaries: mergedSalaries,
+          balancingPeriods: mergedBalancing,
+          dateScheduleOverrides: mergedOverrides,
+          version: 1,
+          updatedAt: serverTimestamp(),
+          updatedByUid: user.uid,
+          updatedByEmail: email,
+          updatedByName: displayName,
+        });
+      }
+
+      tx.update(configRef, {
+        staff: stripPrivateFieldsFromStaff(rawStaff),
+        balancingPeriods: [],
+        dateScheduleOverrides: [],
+        version: Number(cfg.version ?? 1) + 1,
+        updatedAt: serverTimestamp(),
+        updatedByUid: user.uid,
+        updatedByEmail: email,
+        updatedByName: displayName,
+      });
+
+      return true;
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, 'workspace/privatePayroll');
+  }
+}
+
+/**
+ * Safely migrates legacy private staffMonthMeta & monthRemarks from shared
+ * months/{monthKey} into manager-only months/{monthKey}/private/meta.
+ * Zero data loss: copies to private/meta before clearing the shared doc.
+ */
+export async function migrateLegacyMonthMetaIfNeeded(
+  monthKey: string,
+  user: User
+): Promise<boolean> {
+  const email = user.email?.trim().toLowerCase() ?? '';
+  const displayName = user.displayName || email;
+  const monthRef = doc(db, 'months', monthKey);
+  const privMetaRef = doc(db, 'months', monthKey, 'private', 'meta');
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      const [mSnap, pSnap] = await Promise.all([
+        tx.get(monthRef),
+        tx.get(privMetaRef),
+      ]);
+      if (!mSnap.exists()) return false;
+
+      const mData = mSnap.data();
+      const legacyMeta = (mData.staffMonthMeta ?? {}) as Record<string, StaffMonthMeta>;
+      const legacyRemarks = String(mData.monthRemarks ?? '');
+      const hasLegacyMeta = Object.keys(legacyMeta).length > 0;
+      const hasLegacyRemarks = legacyRemarks.length > 0;
+
+      if (!hasLegacyMeta && !hasLegacyRemarks) return false;
+
+      const existingPriv = pSnap.exists() ? pSnap.data() : null;
+      const mergedMeta: Record<string, StaffMonthMeta> = {
+        ...legacyMeta,
+        ...((existingPriv?.staffMonthMeta ?? {}) as Record<string, StaffMonthMeta>),
+      };
+      const mergedRemarks =
+        existingPriv && String(existingPriv.monthRemarks ?? '').length > 0
+          ? String(existingPriv.monthRemarks)
+          : legacyRemarks;
+
+      if (pSnap.exists()) {
+        tx.update(privMetaRef, {
+          staffMonthMeta: mergedMeta,
+          monthRemarks: mergedRemarks,
+          version: Number(pSnap.data().version ?? 1) + 1,
+          updatedAt: serverTimestamp(),
+          updatedByUid: user.uid,
+          updatedByEmail: email,
+          updatedByName: displayName,
+        });
+      } else {
+        tx.set(privMetaRef, {
+          monthKey,
+          staffMonthMeta: mergedMeta,
+          monthRemarks: mergedRemarks,
+          version: 1,
+          updatedAt: serverTimestamp(),
+          updatedByUid: user.uid,
+          updatedByEmail: email,
+          updatedByName: displayName,
+        });
+      }
+
+      tx.update(monthRef, {
+        staffMonthMeta: {},
+        monthRemarks: '',
+        version: Number(mData.version ?? 1) + 1,
+        updatedAt: serverTimestamp(),
+        updatedByUid: user.uid,
+        updatedByEmail: email,
+        updatedByName: displayName,
+      });
+
+      return true;
+    });
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `months/${monthKey}/private/meta`
+    );
+  }
+}
+
 export async function bootstrapManagerWorkspaceIfNeeded(
   user: User
 ): Promise<void> {
@@ -163,14 +356,21 @@ export async function bootstrapManagerWorkspaceIfNeeded(
   }
 
   const configRef = doc(db, 'workspace', 'config');
+  const privatePayrollRef = doc(db, 'workspace', 'privatePayroll');
   try {
-    const configSnap = await getDoc(configRef);
+    const [configSnap, privSnap] = await Promise.all([
+      getDoc(configRef),
+      getDoc(privatePayrollRef),
+    ]);
     if (!configSnap.exists()) {
       await runTransaction(db, async (tx) => {
-        const latest = await tx.get(configRef);
-        if (!latest.exists()) {
+        const [latestCfg, latestPriv] = await Promise.all([
+          tx.get(configRef),
+          tx.get(privatePayrollRef),
+        ]);
+        if (!latestCfg.exists()) {
           tx.set(configRef, {
-            staff: sample.staff,
+            staff: stripPrivateFieldsFromStaff(sample.staff),
             shiftConfigs: sample.shiftConfigs,
             holidays: sample.holidays,
             calculationSettings: DEFAULT_CALCULATION_SETTINGS,
@@ -185,7 +385,38 @@ export async function bootstrapManagerWorkspaceIfNeeded(
             updatedByName: displayName,
           });
         }
+        if (!latestPriv.exists()) {
+          tx.set(privatePayrollRef, {
+            staffSalaries: extractStaffSalaries(sample.staff),
+            balancingPeriods: [],
+            dateScheduleOverrides: [],
+            version: 1,
+            updatedAt: serverTimestamp(),
+            updatedByUid: user.uid,
+            updatedByEmail: email,
+            updatedByName: displayName,
+          });
+        }
       });
+    } else {
+      await migrateLegacyWorkspaceConfigIfNeeded(user);
+      if (!privSnap.exists()) {
+        await runTransaction(db, async (tx) => {
+          const latestPriv = await tx.get(privatePayrollRef);
+          if (!latestPriv.exists()) {
+            tx.set(privatePayrollRef, {
+              staffSalaries: {},
+              balancingPeriods: [],
+              dateScheduleOverrides: [],
+              version: 1,
+              updatedAt: serverTimestamp(),
+              updatedByUid: user.uid,
+              updatedByEmail: email,
+              updatedByName: displayName,
+            });
+          }
+        });
+      }
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'workspace/config');
@@ -193,15 +424,31 @@ export async function bootstrapManagerWorkspaceIfNeeded(
 
   for (const monthKey of ['2026-10', '2026-11', '2026-12']) {
     const monthRef = doc(db, 'months', monthKey);
+    const privMetaRef = doc(db, 'months', monthKey, 'private', 'meta');
     try {
       const mSnap = await getDoc(monthRef);
       if (!mSnap.exists()) {
         await runTransaction(db, async (tx) => {
-          const latest = await tx.get(monthRef);
-          if (!latest.exists()) {
+          const [latestM, latestP] = await Promise.all([
+            tx.get(monthRef),
+            tx.get(privMetaRef),
+          ]);
+          if (!latestM.exists()) {
             tx.set(monthRef, {
               monthKey,
               schedules: sample.schedules[monthKey] ?? {},
+              staffMonthMeta: {},
+              monthRemarks: '',
+              version: 1,
+              updatedAt: serverTimestamp(),
+              updatedByUid: user.uid,
+              updatedByEmail: email,
+              updatedByName: displayName,
+            });
+          }
+          if (!latestP.exists()) {
+            tx.set(privMetaRef, {
+              monthKey,
               staffMonthMeta: sample.staffMonthMeta[monthKey] ?? {},
               monthRemarks: sample.monthRemarks[monthKey] ?? '',
               version: 1,
@@ -212,6 +459,8 @@ export async function bootstrapManagerWorkspaceIfNeeded(
             });
           }
         });
+      } else {
+        await migrateLegacyMonthMetaIfNeeded(monthKey, user);
       }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `months/${monthKey}`);
@@ -295,10 +544,14 @@ export async function saveShiftCellTransaction(params: {
   const email = user.email?.trim().toLowerCase() ?? '';
   const displayName = user.displayName || email;
   const monthRef = doc(db, 'months', monthKey);
+  const privMetaRef = doc(db, 'months', monthKey, 'private', 'meta');
 
   try {
     return await runTransaction(db, async (tx) => {
-      const snap = await tx.get(monthRef);
+      const [snap, privSnap] = await Promise.all([
+        tx.get(monthRef),
+        tx.get(privMetaRef),
+      ]);
 
       if (!snap.exists()) {
         const key = /^\d{1,2}$/.test(dayStr)
@@ -333,10 +586,15 @@ export async function saveShiftCellTransaction(params: {
         string,
         Record<string, ShiftCode | ''>
       >;
-      const serverMetaMap = (data.staffMonthMeta ?? {}) as Record<
+      const legacySharedMeta = (data.staffMonthMeta ?? {}) as Record<
         string,
         StaffMonthMeta
       >;
+      const legacySharedRemarks = String(data.monthRemarks ?? '');
+      const privMetaData = privSnap.exists() ? privSnap.data() : null;
+      const serverMetaMap: Record<string, StaffMonthMeta> = privMetaData
+        ? { ...legacySharedMeta, ...(privMetaData.staffMonthMeta ?? {}) }
+        : legacySharedMeta;
       const updatedByEmail = String(data.updatedByEmail ?? 'another PC');
 
       const outcome = resolveShiftCellUpdate({
@@ -368,15 +626,47 @@ export async function saveShiftCellTransaction(params: {
         `Schedule changed on ${dayStr} by ${email}`
       );
 
+      // Shared roster doc ALWAYS keeps staffMonthMeta empty and monthRemarks empty
       tx.update(monthRef, {
         schedules: outcome.nextSchedules,
-        ...(flaggedCount > 0 ? { staffMonthMeta: nextMetaMap } : {}),
+        staffMonthMeta: {},
+        monthRemarks: '',
         version: outcome.nextVersion,
         updatedAt: serverTimestamp(),
         updatedByUid: user.uid,
         updatedByEmail: email,
         updatedByName: displayName,
       });
+
+      if (
+        flaggedCount > 0 ||
+        Object.keys(legacySharedMeta).length > 0 ||
+        legacySharedRemarks.length > 0
+      ) {
+        if (privSnap.exists()) {
+          tx.update(privMetaRef, {
+            staffMonthMeta: nextMetaMap,
+            monthRemarks:
+              String(privMetaData?.monthRemarks ?? '') || legacySharedRemarks,
+            version: Number(privMetaData?.version ?? 1) + 1,
+            updatedAt: serverTimestamp(),
+            updatedByUid: user.uid,
+            updatedByEmail: email,
+            updatedByName: displayName,
+          });
+        } else {
+          tx.set(privMetaRef, {
+            monthKey,
+            staffMonthMeta: nextMetaMap,
+            monthRemarks: legacySharedRemarks,
+            version: 1,
+            updatedAt: serverTimestamp(),
+            updatedByUid: user.uid,
+            updatedByEmail: email,
+            updatedByName: displayName,
+          });
+        }
+      }
 
       return {
         newVersion: outcome.nextVersion,
@@ -415,10 +705,14 @@ export async function saveShiftBatchTransaction(params: {
   const email = user.email?.trim().toLowerCase() ?? '';
   const displayName = user.displayName || email;
   const monthRef = doc(db, 'months', monthKey);
+  const privMetaRef = doc(db, 'months', monthKey, 'private', 'meta');
 
   try {
     return await runTransaction(db, async (tx) => {
-      const snap = await tx.get(monthRef);
+      const [snap, privSnap] = await Promise.all([
+        tx.get(monthRef),
+        tx.get(privMetaRef),
+      ]);
 
       if (!snap.exists()) {
         const schedules: Record<string, Record<string, ShiftCode | ''>> = {};
@@ -455,10 +749,15 @@ export async function saveShiftBatchTransaction(params: {
         string,
         Record<string, ShiftCode | ''>
       >;
-      const serverMetaMap = (data.staffMonthMeta ?? {}) as Record<
+      const legacySharedMeta = (data.staffMonthMeta ?? {}) as Record<
         string,
         StaffMonthMeta
       >;
+      const legacySharedRemarks = String(data.monthRemarks ?? '');
+      const privMetaData = privSnap.exists() ? privSnap.data() : null;
+      const serverMetaMap: Record<string, StaffMonthMeta> = privMetaData
+        ? { ...legacySharedMeta, ...(privMetaData.staffMonthMeta ?? {}) }
+        : legacySharedMeta;
       const updatedByEmail = String(data.updatedByEmail ?? 'another PC');
 
       const outcome = resolveShiftBatchUpdate({
@@ -490,15 +789,47 @@ export async function saveShiftBatchTransaction(params: {
         `Schedule batch updated (${patches.length} cell(s)) by ${email}`
       );
 
+      // Shared roster doc ALWAYS keeps staffMonthMeta empty and monthRemarks empty
       tx.update(monthRef, {
         schedules: outcome.nextSchedules,
-        ...(flaggedCount > 0 ? { staffMonthMeta: nextMetaMap } : {}),
+        staffMonthMeta: {},
+        monthRemarks: '',
         version: outcome.nextVersion,
         updatedAt: serverTimestamp(),
         updatedByUid: user.uid,
         updatedByEmail: email,
         updatedByName: displayName,
       });
+
+      if (
+        flaggedCount > 0 ||
+        Object.keys(legacySharedMeta).length > 0 ||
+        legacySharedRemarks.length > 0
+      ) {
+        if (privSnap.exists()) {
+          tx.update(privMetaRef, {
+            staffMonthMeta: nextMetaMap,
+            monthRemarks:
+              String(privMetaData?.monthRemarks ?? '') || legacySharedRemarks,
+            version: Number(privMetaData?.version ?? 1) + 1,
+            updatedAt: serverTimestamp(),
+            updatedByUid: user.uid,
+            updatedByEmail: email,
+            updatedByName: displayName,
+          });
+        } else {
+          tx.set(privMetaRef, {
+            monthKey,
+            staffMonthMeta: nextMetaMap,
+            monthRemarks: legacySharedRemarks,
+            version: 1,
+            updatedAt: serverTimestamp(),
+            updatedByUid: user.uid,
+            updatedByEmail: email,
+            updatedByName: displayName,
+          });
+        }
+      }
 
       return {
         newVersion: outcome.nextVersion,
@@ -537,11 +868,11 @@ export async function saveStaffMetaPatchTransaction(params: {
   } = params;
   const email = user.email?.trim().toLowerCase() ?? '';
   const displayName = user.displayName || email;
-  const monthRef = doc(db, 'months', monthKey);
+  const privMetaRef = doc(db, 'months', monthKey, 'private', 'meta');
 
   try {
     return await runTransaction(db, async (tx) => {
-      const snap = await tx.get(monthRef);
+      const snap = await tx.get(privMetaRef);
 
       if (!snap.exists()) {
         const meta: StaffMonthMeta = {
@@ -566,9 +897,8 @@ export async function saveStaffMetaPatchTransaction(params: {
             ? { periodApprovals: patch.periodApprovals }
             : {}),
         };
-        tx.set(monthRef, {
+        tx.set(privMetaRef, {
           monthKey,
-          schedules: {},
           staffMonthMeta: { [staffId]: meta },
           monthRemarks: '',
           version: 1,
@@ -633,7 +963,7 @@ export async function saveStaffMetaPatchTransaction(params: {
       };
 
       const nextVersion = serverVersion + 1;
-      tx.update(monthRef, {
+      tx.update(privMetaRef, {
         staffMonthMeta: nextMetaMap,
         version: nextVersion,
         updatedAt: serverTimestamp(),
@@ -652,7 +982,11 @@ export async function saveStaffMetaPatchTransaction(params: {
     if (error instanceof TransactionConflictError) {
       throw error;
     }
-    handleFirestoreError(error, OperationType.UPDATE, `months/${monthKey}`);
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `months/${monthKey}/private/meta`
+    );
   }
 }
 
@@ -664,11 +998,11 @@ export async function flagMonthApprovedReportsNeedsReview(params: {
   const { monthKey, reason, user } = params;
   const email = user.email?.trim().toLowerCase() ?? '';
   const displayName = user.displayName || email;
-  const monthRef = doc(db, 'months', monthKey);
+  const privMetaRef = doc(db, 'months', monthKey, 'private', 'meta');
 
   try {
     return await runTransaction(db, async (tx) => {
-      const snap = await tx.get(monthRef);
+      const snap = await tx.get(privMetaRef);
       if (!snap.exists()) return 0;
 
       const data = snap.data();
@@ -698,7 +1032,7 @@ export async function flagMonthApprovedReportsNeedsReview(params: {
       );
       if (flaggedCount === 0) return 0;
 
-      tx.update(monthRef, {
+      tx.update(privMetaRef, {
         staffMonthMeta: nextMetaMap,
         version: serverVersion + 1,
         updatedAt: serverTimestamp(),
@@ -710,7 +1044,11 @@ export async function flagMonthApprovedReportsNeedsReview(params: {
       return flaggedCount;
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `months/${monthKey}`);
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `months/${monthKey}/private/meta`
+    );
   }
 }
 
@@ -740,11 +1078,11 @@ export async function saveStaffMetaTransaction(params: {
   } = params;
   const email = user.email?.trim().toLowerCase() ?? '';
   const displayName = user.displayName || email;
-  const monthRef = doc(db, 'months', monthKey);
+  const privMetaRef = doc(db, 'months', monthKey, 'private', 'meta');
 
   try {
     return await runTransaction(db, async (tx) => {
-      const snap = await tx.get(monthRef);
+      const snap = await tx.get(privMetaRef);
 
       if (!snap.exists()) {
         const meta: StaffMonthMeta = {
@@ -752,9 +1090,8 @@ export async function saveStaffMetaTransaction(params: {
             field === 'approval' ? (newValue as ApprovalState) : 'Pending',
           remarks: field === 'remarks' ? String(newValue) : '',
         };
-        tx.set(monthRef, {
+        tx.set(privMetaRef, {
           monthKey,
-          schedules: {},
           staffMonthMeta: { [staffId]: meta },
           monthRemarks: '',
           version: 1,
@@ -806,7 +1143,7 @@ export async function saveStaffMetaTransaction(params: {
       };
 
       const nextVersion = serverVersion + 1;
-      tx.update(monthRef, {
+      tx.update(privMetaRef, {
         staffMonthMeta: nextMetaMap,
         version: nextVersion,
         updatedAt: serverTimestamp(),
@@ -825,7 +1162,11 @@ export async function saveStaffMetaTransaction(params: {
     if (error instanceof TransactionConflictError) {
       throw error;
     }
-    handleFirestoreError(error, OperationType.UPDATE, `months/${monthKey}`);
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `months/${monthKey}/private/meta`
+    );
   }
 }
 
@@ -851,16 +1192,15 @@ export async function saveMonthRemarksTransaction(params: {
   } = params;
   const email = user.email?.trim().toLowerCase() ?? '';
   const displayName = user.displayName || email;
-  const monthRef = doc(db, 'months', monthKey);
+  const privMetaRef = doc(db, 'months', monthKey, 'private', 'meta');
 
   try {
     return await runTransaction(db, async (tx) => {
-      const snap = await tx.get(monthRef);
+      const snap = await tx.get(privMetaRef);
 
       if (!snap.exists()) {
-        tx.set(monthRef, {
+        tx.set(privMetaRef, {
           monthKey,
-          schedules: {},
           staffMonthMeta: {},
           monthRemarks: newRemarks,
           version: 1,
@@ -896,7 +1236,7 @@ export async function saveMonthRemarksTransaction(params: {
       }
 
       const nextVersion = serverVersion + 1;
-      tx.update(monthRef, {
+      tx.update(privMetaRef, {
         monthRemarks: newRemarks,
         version: nextVersion,
         updatedAt: serverTimestamp(),
@@ -915,7 +1255,11 @@ export async function saveMonthRemarksTransaction(params: {
     if (error instanceof TransactionConflictError) {
       throw error;
     }
-    handleFirestoreError(error, OperationType.UPDATE, `months/${monthKey}`);
+    handleFirestoreError(
+      error,
+      OperationType.UPDATE,
+      `months/${monthKey}/private/meta`
+    );
   }
 }
 
@@ -947,15 +1291,20 @@ export async function saveWorkspaceConfigTransaction(params: {
   const email = user.email?.trim().toLowerCase() ?? '';
   const displayName = user.displayName || email;
   const configRef = doc(db, 'workspace', 'config');
+  const privatePayrollRef = doc(db, 'workspace', 'privatePayroll');
 
   try {
     return await runTransaction(db, async (tx) => {
-      const snap = await tx.get(configRef);
+      const [snap, privSnap] = await Promise.all([
+        tx.get(configRef),
+        tx.get(privatePayrollRef),
+      ]);
       const sample = createInitialAppState();
 
       if (!snap.exists()) {
+        const nextStaff = patch.staff ?? sample.staff;
         tx.set(configRef, {
-          staff: patch.staff ?? sample.staff,
+          staff: stripPrivateFieldsFromStaff(nextStaff),
           shiftConfigs: patch.shiftConfigs ?? sample.shiftConfigs,
           holidays: patch.holidays ?? sample.holidays,
           calculationSettings:
@@ -963,10 +1312,22 @@ export async function saveWorkspaceConfigTransaction(params: {
           calculationRuleHistory: patch.calculationRuleHistory ?? [
             patch.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS,
           ],
-          balancingPeriods: patch.balancingPeriods ?? [],
+          balancingPeriods: [],
           replacementLeaveLinks: patch.replacementLeaveLinks ?? [],
-          dateScheduleOverrides: patch.dateScheduleOverrides ?? [],
+          dateScheduleOverrides: [],
           version: 1,
+          updatedAt: serverTimestamp(),
+          updatedByUid: user.uid,
+          updatedByEmail: email,
+          updatedByName: displayName,
+        });
+        tx.set(privatePayrollRef, {
+          staffSalaries: extractStaffSalaries(nextStaff),
+          balancingPeriods: patch.balancingPeriods ?? [],
+          dateScheduleOverrides: patch.dateScheduleOverrides ?? [],
+          version: privSnap.exists()
+            ? Number(privSnap.data().version ?? 1) + 1
+            : 1,
           updatedAt: serverTimestamp(),
           updatedByUid: user.uid,
           updatedByEmail: email,
@@ -976,6 +1337,7 @@ export async function saveWorkspaceConfigTransaction(params: {
       }
 
       const data = snap.data();
+      const privData = privSnap.exists() ? privSnap.data() : null;
       const serverVersion = Number(data.version ?? 1);
       const updatedByEmail = String(data.updatedByEmail ?? 'another PC');
 
@@ -1031,11 +1393,14 @@ export async function saveWorkspaceConfigTransaction(params: {
         }
       }
 
+      const rawStaffToWrite = (patch.staff ?? data.staff ?? []) as StaffMember[];
       const nextVersion = serverVersion + 1;
       const updatePayload: Record<string, unknown> = {
-        staff: patch.staff ?? data.staff,
+        staff: stripPrivateFieldsFromStaff(rawStaffToWrite),
         shiftConfigs: patch.shiftConfigs ?? data.shiftConfigs,
         holidays: patch.holidays ?? data.holidays,
+        balancingPeriods: [],
+        dateScheduleOverrides: [],
         version: nextVersion,
         updatedAt: serverTimestamp(),
         updatedByUid: user.uid,
@@ -1049,17 +1414,61 @@ export async function saveWorkspaceConfigTransaction(params: {
       if (patch.calculationRuleHistory !== undefined) {
         updatePayload.calculationRuleHistory = patch.calculationRuleHistory;
       }
-      if (patch.balancingPeriods !== undefined) {
-        updatePayload.balancingPeriods = patch.balancingPeriods;
-      }
       if (patch.replacementLeaveLinks !== undefined) {
         updatePayload.replacementLeaveLinks = patch.replacementLeaveLinks;
       }
-      if (patch.dateScheduleOverrides !== undefined) {
-        updatePayload.dateScheduleOverrides = patch.dateScheduleOverrides;
-      }
 
       tx.update(configRef, updatePayload);
+
+      // Persist salaries, balancing periods, and schedule overrides ONLY in manager-only privatePayroll
+      const shouldUpdatePrivate =
+        !privSnap.exists() ||
+        patch.staff !== undefined ||
+        patch.balancingPeriods !== undefined ||
+        patch.dateScheduleOverrides !== undefined;
+
+      if (shouldUpdatePrivate) {
+        const nextSalaries: Record<string, number | null> = {
+          ...((privData?.staffSalaries ?? {}) as Record<string, number | null>),
+          ...extractStaffSalaries(data.staff ?? []),
+          ...(patch.staff ? extractStaffSalaries(patch.staff) : {}),
+        };
+        const nextBalancing =
+          patch.balancingPeriods ??
+          (privData?.balancingPeriods as BalancingPeriodException[] | undefined) ??
+          (data.balancingPeriods as BalancingPeriodException[] | undefined) ??
+          [];
+        const nextOverrides =
+          patch.dateScheduleOverrides ??
+          (privData?.dateScheduleOverrides as DateScheduleOverride[] | undefined) ??
+          (data.dateScheduleOverrides as DateScheduleOverride[] | undefined) ??
+          [];
+
+        if (privSnap.exists()) {
+          tx.update(privatePayrollRef, {
+            staffSalaries: nextSalaries,
+            balancingPeriods: nextBalancing,
+            dateScheduleOverrides: nextOverrides,
+            version: Number(privData?.version ?? 1) + 1,
+            updatedAt: serverTimestamp(),
+            updatedByUid: user.uid,
+            updatedByEmail: email,
+            updatedByName: displayName,
+          });
+        } else {
+          tx.set(privatePayrollRef, {
+            staffSalaries: nextSalaries,
+            balancingPeriods: nextBalancing,
+            dateScheduleOverrides: nextOverrides,
+            version: 1,
+            updatedAt: serverTimestamp(),
+            updatedByUid: user.uid,
+            updatedByEmail: email,
+            updatedByName: displayName,
+          });
+        }
+      }
+
       return nextVersion;
     });
   } catch (error) {

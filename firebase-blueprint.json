@@ -206,12 +206,109 @@
         "updatedByEmail",
         "updatedByName"
       ]
+    },
+    "MonthPrivateMeta": {
+      "title": "MonthPrivateMeta",
+      "description": "Manager-only monthly metadata separated from the shared roster: confidential remarks, lateness minutes, reference overrides, frozen snapshots (with salary/monetary snapshots), approval overrides, and period-keyed approvals.",
+      "type": "object",
+      "properties": {
+        "monthKey": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}$",
+          "maxLength": 7
+        },
+        "staffMonthMeta": {
+          "type": "object",
+          "description": "Map of staffId -> StaffMonthMeta (confidential remarks, lateness, overrides, snapshots, periodApprovals)."
+        },
+        "monthRemarks": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "version": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "updatedByName": {
+          "type": "string",
+          "maxLength": 120
+        }
+      },
+      "required": [
+        "monthKey",
+        "staffMonthMeta",
+        "monthRemarks",
+        "version",
+        "updatedAt",
+        "updatedByUid",
+        "updatedByEmail",
+        "updatedByName"
+      ]
+    },
+    "PrivatePayroll": {
+      "title": "PrivatePayroll",
+      "description": "Manager-only workspace document storing sensitive payroll salaries, balancing exceptions (with reasons/approvers), and date schedule overrides (with reasons/approvers), isolated from staff-readable roster config.",
+      "type": "object",
+      "properties": {
+        "staffSalaries": {
+          "type": "object",
+          "description": "Map of staffId -> basicMonthlySalary (number or null)."
+        },
+        "balancingPeriods": {
+          "type": "array",
+          "description": "Bounded list (max 50) of manager-approved multi-week OT balancing exceptions."
+        },
+        "dateScheduleOverrides": {
+          "type": "array",
+          "description": "Bounded list (max 200) of approved date-specific schedule overrides."
+        },
+        "version": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "updatedByName": {
+          "type": "string",
+          "maxLength": 120
+        }
+      },
+      "required": [
+        "staffSalaries",
+        "balancingPeriods",
+        "dateScheduleOverrides",
+        "version",
+        "updatedAt",
+        "updatedByUid",
+        "updatedByEmail",
+        "updatedByName"
+      ]
     }
   },
   "firestore": {
     "/authorizedUsers/{userKey}": {
       "schema": "AuthorizedUser",
-      "description": "Approved user authorization record keyed by normalized verified email."
+      "description": "Approved user authorization record keyed by normalized verified email (readable by self or manager)."
     },
     "/workspace/accessDirectory": {
       "schema": "AccessDirectory",
@@ -219,11 +316,19 @@
     },
     "/workspace/config": {
       "schema": "WorkspaceConfig",
-      "description": "Shared staff, shift codes, holidays, RMS calculation rules, balancing periods, RL links, and date overrides."
+      "description": "Shared non-sensitive roster config (staff without salaries, shift codes, holidays, calculation rules, RL links). balancingPeriods/dateScheduleOverrides kept empty on new writes."
+    },
+    "/workspace/privatePayroll": {
+      "schema": "PrivatePayroll",
+      "description": "Manager-only salaries, balancing exceptions, and date schedule overrides."
     },
     "/months/{monthId}": {
       "schema": "MonthTimetable",
-      "description": "Monthly timetable document (e.g., 2026-11) keyed by ISO dates with optimistic concurrency version and frozen approval snapshots."
+      "description": "Shared team roster schedules keyed by ISO dates. staffMonthMeta and monthRemarks kept empty on new writes."
+    },
+    "/months/{monthId}/private/meta": {
+      "schema": "MonthPrivateMeta",
+      "description": "Manager-only confidential remarks, lateness, overrides, approval overrides, frozen snapshots, and periodApprovals."
     }
   }
 }
