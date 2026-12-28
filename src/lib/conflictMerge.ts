@@ -175,3 +175,111 @@ export function resolveShiftCellUpdate(
     ],
   });
 }
+
+export interface CalculationSettingsMergeParams {
+  serverSettings: Record<string, unknown>;
+  localExpectedSettings: Record<string, unknown>;
+  localNextSettings: Record<string, unknown>;
+  serverVersion: number;
+  expectedVersion: number;
+  updatedByEmail: string;
+  forceOverwrite?: boolean;
+}
+
+export type CalculationSettingsMergeResult =
+  | {
+      status: 'ok';
+      mergedSettings: Record<string, unknown>;
+      nextVersion: number;
+      mergedFromOtherPc: boolean;
+      changedFields: string[];
+    }
+  | {
+      status: 'conflict';
+      conflictingFields: string[];
+      yourValue: string;
+      serverValue: string;
+      serverVersion: number;
+      updatedByEmail: string;
+    };
+
+/**
+ * Field-level 3-way merge for CalculationSettings across two PCs.
+ * - Edits to DIFFERENT fields auto-merge without data loss.
+ * - Concurrent edits to the SAME field trigger a conflict showing both values.
+ */
+export function resolveCalculationSettingsMerge(
+  params: CalculationSettingsMergeParams
+): CalculationSettingsMergeResult {
+  const {
+    serverSettings,
+    localExpectedSettings,
+    localNextSettings,
+    serverVersion,
+    expectedVersion,
+    updatedByEmail,
+    forceOverwrite = false,
+  } = params;
+
+  const allKeys = Array.from(
+    new Set([
+      ...Object.keys(serverSettings ?? {}),
+      ...Object.keys(localExpectedSettings ?? {}),
+      ...Object.keys(localNextSettings ?? {}),
+    ])
+  );
+
+  const localChangedKeys = allKeys.filter(
+    (k) => (localNextSettings[k] ?? null) !== (localExpectedSettings[k] ?? null)
+  );
+
+  if (forceOverwrite || expectedVersion <= 0 || serverVersion === expectedVersion) {
+    return {
+      status: 'ok',
+      mergedSettings: { ...serverSettings, ...localNextSettings },
+      nextVersion: serverVersion + 1,
+      mergedFromOtherPc: false,
+      changedFields: localChangedKeys,
+    };
+  }
+
+  // Server moved ahead — check per-field 3-way conflicts
+  const conflictingFields: string[] = [];
+  const mergedSettings: Record<string, unknown> = { ...serverSettings };
+
+  for (const key of localChangedKeys) {
+    const serverVal = serverSettings[key] ?? null;
+    const baseVal = localExpectedSettings[key] ?? null;
+    const localVal = localNextSettings[key] ?? null;
+
+    if (serverVal !== baseVal && serverVal !== localVal) {
+      conflictingFields.push(key);
+    } else {
+      mergedSettings[key] = localNextSettings[key];
+    }
+  }
+
+  if (conflictingFields.length > 0) {
+    return {
+      status: 'conflict',
+      conflictingFields,
+      yourValue: conflictingFields
+        .map((k) => `${k}: ${String(localNextSettings[k] ?? '(unset)')}`)
+        .join(', '),
+      serverValue: conflictingFields
+        .map((k) => `${k}: ${String(serverSettings[k] ?? '(unset)')}`)
+        .join(', '),
+      serverVersion,
+      updatedByEmail,
+    };
+  }
+
+  return {
+    status: 'ok',
+    mergedSettings,
+    nextVersion: serverVersion + 1,
+    mergedFromOtherPc: true,
+    changedFields: localChangedKeys,
+  };
+}
+

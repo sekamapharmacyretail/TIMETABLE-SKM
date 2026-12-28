@@ -130,6 +130,27 @@ export interface ReferenceHoursOverride {
   approvedAt: string; // ISO timestamp
 }
 
+export interface ApprovalOverrideRecord {
+  reason: string;
+  approvedByEmail: string;
+  approvedAt: string; // ISO timestamp
+  overriddenBlockers: string[];
+}
+
+export interface CompactSnapshotDay {
+  d: string; // YYYY-MM-DD
+  c: string; // ShiftCode | ''
+  a: number | null; // actualMinutes
+  l: number | null; // paidLeaveMinutes
+  p: number | null; // phOffCreditMinutes
+  u: number | null; // unpaidMinutes
+  o: number; // ordinaryMinutes
+  n: number; // normalOtMinutes
+  w: number; // phWithinMinutes
+  x: number; // phAboveMinutes
+  r?: string; // rlStatus
+}
+
 export interface PeriodReportSnapshotSummary {
   periodKey: string;
   periodLabel: string;
@@ -150,8 +171,10 @@ export interface PeriodReportSnapshotSummary {
   normalOtMinutes: number | null;
   phWithinMinutes: number | null;
   phAboveMinutes: number | null;
+  rlOpeningCount?: number;
   rlEarnedCount: number;
   rlTakenCount: number;
+  rlClosingCount?: number;
   rlBalanceCount: number;
   latenessMinutes: number;
   status: 'ok' | 'needs_configuration' | 'provisional';
@@ -159,6 +182,29 @@ export interface PeriodReportSnapshotSummary {
   rulesEffectiveFrom: string;
   approvedAt: string;
   approvedByEmail: string;
+  // Strengthened snapshot fields for full drift detection & historical audit
+  settingsSnapshot?: CalculationSettings;
+  basicMonthlySalarySnapshot?: number | null;
+  monetaryEstimateSnapshot?: {
+    hourlyRate: number;
+    basicMonthlySalary: number;
+    divisorDays: number;
+    divisorHours: number;
+    normalOtAdditional: number;
+    phWithinAdditional: number;
+    phAboveAdditional: number;
+    totalAdditionalPayment: number;
+    label: 'Additional payment (excludes basic salary)';
+  } | null;
+  dailyBreakdownSnapshot?: CompactSnapshotDay[];
+  approvalOverride?: ApprovalOverrideRecord | null;
+}
+
+export interface PeriodApprovalRecord {
+  approval: ApprovalState;
+  approvedSnapshot?: PeriodReportSnapshotSummary | null;
+  needsReviewReason?: string;
+  approvalOverride?: ApprovalOverrideRecord | null;
 }
 
 export interface StaffMonthMeta {
@@ -168,6 +214,9 @@ export interface StaffMonthMeta {
   referenceOverride?: ReferenceHoursOverride | null;
   approvedSnapshot?: PeriodReportSnapshotSummary | null;
   needsReviewReason?: string;
+  // Keyed by exact periodKey so custom reports never overwrite another period's approval
+  periodApprovals?: Record<string, PeriodApprovalRecord>;
+  approvalOverride?: ApprovalOverrideRecord | null;
 }
 
 export interface PublicHoliday {
@@ -182,6 +231,9 @@ export interface PublicHoliday {
 export type ReferenceHoursMethod = 'weekday_template' | 'average_calendar';
 
 export type LeaveOtTreatment = 'reduces_requirement' | 'full_target_worked_only';
+export type PaidLeaveOtTreatment = 'reduces_requirement' | 'full_target_worked_only';
+export type UnpaidLeaveOtTreatment = 'full_target_worked_only' | 'reduces_requirement';
+export type OvernightPhPolicy = 'start_date_basis' | 'split_by_actual_date';
 
 export interface CalculationSettings {
   effectiveFrom: string; // YYYY-MM-DD
@@ -191,7 +243,12 @@ export interface CalculationSettings {
   phWorkThresholdMinutes: number; // Default 480 (8 hours)
   phMultiplierWithin: number; // Default 2
   phMultiplierAbove: number; // Default 3
+  // Legacy combined field preserved for backward compatibility with existing Firestore docs
   leaveOtTreatment: LeaveOtTreatment;
+  // Explicit separate settings (take precedence over legacy leaveOtTreatment)
+  paidLeaveOtTreatment?: PaidLeaveOtTreatment;
+  unpaidLeaveOtTreatment?: UnpaidLeaveOtTreatment;
+  overnightPhPolicy?: OvernightPhPolicy;
   monetaryEstimatesEnabled: boolean;
   hourlyRateDivisorDays: number; // Default 26
   hourlyRateDivisorHours: number; // Default 8

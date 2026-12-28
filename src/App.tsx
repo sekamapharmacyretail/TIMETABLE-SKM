@@ -161,14 +161,19 @@ export default function App() {
     []
   );
 
-  // Sync only the month docs needed for the active period + Sun–Sat boundary weeks (typically 2-3 docs)
+  // Sync month docs needed for the active period, Sun–Sat boundary weeks, and prior RL takenDate reconciliation
   const neededMonthKeys = useMemo(() => {
     const keys = new Set(
       getMonthKeysForRange(period.startDate, period.endDate, true)
     );
     keys.add(selectedMonth);
-    return Array.from(keys).sort();
-  }, [period.startDate, period.endDate, selectedMonth]);
+    for (const link of configData.replacementLeaveLinks ?? []) {
+      if (link.takenDate && link.takenDate <= period.endDate && /^\d{4}-\d{2}-\d{2}$/.test(link.takenDate)) {
+        keys.add(link.takenDate.slice(0, 7));
+      }
+    }
+    return Array.from(keys).sort().slice(-12); // Cap live listeners safely
+  }, [period.startDate, period.endDate, selectedMonth, configData.replacementLeaveLinks]);
   const neededMonthKeysKey = neededMonthKeys.join(',');
 
   const activeMetaMonthKey =
@@ -698,9 +703,15 @@ export default function App() {
     for (const mk of neededMonthKeys) {
       const md = monthDocsMap[mk];
       if (!md) continue;
-      const hasApproved = Object.values(md.staffMonthMeta ?? {}).some(
-        (m) => m?.approval === 'Approved'
-      );
+      const hasApproved = Object.values(md.staffMonthMeta ?? {}).some((m) => {
+        if (m?.approval === 'Approved') return true;
+        if (m?.periodApprovals) {
+          return Object.values(m.periodApprovals).some(
+            (rec) => rec?.approval === 'Approved'
+          );
+        }
+        return false;
+      });
       if (!hasApproved) continue;
       totalFlagged += await flagMonthApprovedReportsNeedsReview({
         monthKey: mk,
@@ -721,10 +732,15 @@ export default function App() {
     reviewReason?: string
   ) => {
     if (!user || serverRole !== 'manager') return;
+    const localExpectedCalculationSettings =
+      patch.calculationSettings !== undefined
+        ? configData.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS
+        : undefined;
     setSyncNotice(null);
     try {
       await saveWorkspaceConfigTransaction({
         patch,
+        localExpectedCalculationSettings,
         expectedVersion: configData.version,
         user,
       });
@@ -744,6 +760,7 @@ export default function App() {
           retryForce: async () => {
             await saveWorkspaceConfigTransaction({
               patch,
+              localExpectedCalculationSettings,
               expectedVersion: err.serverVersion,
               user,
               forceOverwrite: true,

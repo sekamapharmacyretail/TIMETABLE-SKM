@@ -12,12 +12,14 @@ import {
   X,
 } from 'lucide-react';
 import {
+  ApprovalOverrideRecord,
   ApprovalState,
   BalancingPeriodException,
   CalculationSettings,
   DateScheduleOverride,
   LeaveCreditSource,
-  LeaveOtTreatment,
+  OvernightPhPolicy,
+  PaidLeaveOtTreatment,
   PeriodReportSnapshotSummary,
   PublicHoliday,
   ReferenceHoursMethod,
@@ -27,6 +29,7 @@ import {
   ShiftCodeConfig,
   StaffMember,
   StaffMonthMeta,
+  UnpaidLeaveOtTreatment,
   UserRole,
 } from '../types/timetable';
 import {
@@ -44,7 +47,11 @@ import {
   formatMinutesAsHours,
   hasSnapshotDrifted,
   hoursToMinutes,
+  resolveOvernightPhPolicy,
+  resolvePaidLeaveOtTreatment,
+  resolveUnpaidLeaveOtTreatment,
   StaffPeriodReportRow,
+  validateBalancingPeriods,
 } from '../utils/calculationEngine';
 import { StaffBreakdownModal } from './StaffBreakdownModal';
 
@@ -112,6 +119,10 @@ export function ReportsView({
   const [overrideHours, setOverrideHours] = useState('');
   const [overrideReason, setOverrideReason] = useState('');
 
+  // Blocked approval / audited manager override modal
+  const [approvalGateRow, setApprovalGateRow] = useState<StaffPeriodReportRow | null>(null);
+  const [approvalOverrideReason, setApprovalOverrideReason] = useState('');
+
   // Rules panel draft
   const [settingsDraft, setSettingsDraft] = useState<CalculationSettings>(
     calculationSettings
@@ -123,6 +134,7 @@ export function ReportsView({
   const [bpRefHours, setBpRefHours] = useState('90');
   const [bpReason, setBpReason] = useState('');
   const [bpStaffIds, setBpStaffIds] = useState<string[]>([]);
+  const [bpFormError, setBpFormError] = useState<string | null>(null);
 
   // RL link form
   const [rlStaffId, setRlStaffId] = useState(staff[0]?.id ?? '');
@@ -187,7 +199,31 @@ export function ReportsView({
     onChangePeriod(makeCustomPeriod(customStart, customEnd, customLabel));
   };
 
-  const handleApprovalChange = (row: StaffPeriodReportRow, next: ApprovalState) => {
+  const getPeriodApprovalEntry = (staffId: string) => {
+    const meta = staffMonthMeta[staffId];
+    const keyed = meta?.periodApprovals?.[period.periodKey];
+    if (keyed) return keyed;
+    if (period.mode === 'calendar_month' && meta) {
+      return {
+        approval: meta.approval,
+        approvedSnapshot: meta.approvedSnapshot,
+        needsReviewReason: meta.needsReviewReason,
+        approvalOverride: meta.approvalOverride,
+      };
+    }
+    return {
+      approval: 'Pending' as ApprovalState,
+      approvedSnapshot: null,
+      needsReviewReason: '',
+      approvalOverride: null,
+    };
+  };
+
+  const commitApproval = (
+    row: StaffPeriodReportRow,
+    next: ApprovalState,
+    approvalOverride?: ApprovalOverrideRecord | null
+  ) => {
     if (next === 'Approved') {
       const snap: PeriodReportSnapshotSummary = buildApprovedSnapshotSummary({
         row,
@@ -195,17 +231,63 @@ export function ReportsView({
         rulesEffectiveFrom: calculationSettings.effectiveFrom,
         approvedByEmail: currentUserEmail,
         approvedAt: new Date().toISOString(),
+        settings: calculationSettings,
+        approvalOverride: approvalOverride ?? null,
       });
       onUpdateStaffMetaPatch(row.staff.id, {
-        approval: 'Approved',
-        approvedSnapshot: snap,
-        needsReviewReason: '',
+        ...(period.mode === 'calendar_month'
+          ? {
+              approval: 'Approved' as ApprovalState,
+              approvedSnapshot: snap,
+              needsReviewReason: '',
+              approvalOverride: approvalOverride ?? null,
+            }
+          : {}),
+        periodApprovals: {
+          [period.periodKey]: {
+            approval: 'Approved',
+            approvedSnapshot: snap,
+            needsReviewReason: '',
+            approvalOverride: approvalOverride ?? null,
+          },
+        },
       });
     } else {
+      const existingEntry = getPeriodApprovalEntry(row.staff.id);
       onUpdateStaffMetaPatch(row.staff.id, {
-        approval: next,
+        ...(period.mode === 'calendar_month' ? { approval: next } : {}),
+        periodApprovals: {
+          [period.periodKey]: {
+            ...existingEntry,
+            approval: next,
+          },
+        },
       });
     }
+  };
+
+  const handleApprovalChange = (row: StaffPeriodReportRow, next: ApprovalState) => {
+    if (next === 'Approved' && row.approvalBlocked) {
+      // Block normal approval and display exact reasons (optional audited override inside modal)
+      setApprovalGateRow(row);
+      setApprovalOverrideReason('');
+      return;
+    }
+    commitApproval(row, next, null);
+  };
+
+  const handleConfirmOverrideApproval = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!approvalGateRow || !approvalOverrideReason.trim()) return;
+    const overrideRecord: ApprovalOverrideRecord = {
+      reason: approvalOverrideReason.trim(),
+      approvedByEmail: currentUserEmail,
+      approvedAt: new Date().toISOString(),
+      overriddenBlockers: [...approvalGateRow.approvalBlockers],
+    };
+    commitApproval(approvalGateRow, 'Approved', overrideRecord);
+    setApprovalGateRow(null);
+    setApprovalOverrideReason('');
   };
 
   const openOverrideModal = (row: StaffPeriodReportRow) => {
@@ -255,10 +337,8 @@ export function ReportsView({
 
   const addBalancingPeriod = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!bpStart || !bpEnd || bpStart > bpEnd || !bpReason.trim() || bpStaffIds.length === 0) {
-      return;
-    }
-    const next: BalancingPeriodException = {
+    setBpFormError(null);
+    const candidate: BalancingPeriodException = {
       id: `bp-${Date.now()}`,
       startDate: bpStart,
       endDate: bpEnd,
@@ -268,7 +348,16 @@ export function ReportsView({
       approvedByEmail: currentUserEmail,
       approvedAt: new Date().toISOString(),
     };
-    onSaveBalancingPeriods([...balancingPeriods, next]);
+    const check = validateBalancingPeriods([...balancingPeriods, candidate]);
+    if (!check.valid) {
+      setBpFormError(check.errors.join(' '));
+      return;
+    }
+    if (!bpReason.trim()) {
+      setBpFormError('Reason is required for audit trail.');
+      return;
+    }
+    onSaveBalancingPeriods([...balancingPeriods, candidate]);
     setBpReason('');
     setBpStaffIds([]);
   };
@@ -523,14 +612,15 @@ export function ReportsView({
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Leave Treatment in Weekly OT
+                Paid Leave in Weekly OT
               </label>
               <select
-                value={settingsDraft.leaveOtTreatment}
+                value={resolvePaidLeaveOtTreatment(settingsDraft)}
                 onChange={(e) =>
                   setSettingsDraft((s) => ({
                     ...s,
-                    leaveOtTreatment: e.target.value as LeaveOtTreatment,
+                    paidLeaveOtTreatment: e.target.value as PaidLeaveOtTreatment,
+                    leaveOtTreatment: e.target.value as PaidLeaveOtTreatment,
                   }))
                 }
                 className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
@@ -538,6 +628,58 @@ export function ReportsView({
                 <option value="reduces_requirement">Reduces remaining normal req.</option>
                 <option value="full_target_worked_only">Full worked target only</option>
               </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Unpaid Leave (UL) in Weekly OT
+              </label>
+              <select
+                value={resolveUnpaidLeaveOtTreatment(settingsDraft)}
+                onChange={(e) =>
+                  setSettingsDraft((s) => ({
+                    ...s,
+                    unpaidLeaveOtTreatment: e.target.value as UnpaidLeaveOtTreatment,
+                  }))
+                }
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
+              >
+                <option value="full_target_worked_only">Full target only (UL never reduces OT)</option>
+                <option value="reduces_requirement">Reduces remaining normal req.</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Overnight PH-Boundary Policy
+              </label>
+              <select
+                value={resolveOvernightPhPolicy(settingsDraft)}
+                onChange={(e) =>
+                  setSettingsDraft((s) => ({
+                    ...s,
+                    overnightPhPolicy: e.target.value as OvernightPhPolicy,
+                  }))
+                }
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
+              >
+                <option value="start_date_basis">Start-date basis (entire shift)</option>
+                <option value="split_by_actual_date">Split by actual calendar date</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Default Outlet / Region
+              </label>
+              <input
+                type="text"
+                value={settingsDraft.defaultOutletRegion}
+                onChange={(e) =>
+                  setSettingsDraft((s) => ({
+                    ...s,
+                    defaultOutletRegion: e.target.value || 'All',
+                  }))
+                }
+                className="w-full rounded-lg border border-slate-200 px-2.5 py-2 text-xs"
+              />
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -612,24 +754,76 @@ export function ReportsView({
                 />
               </div>
             </div>
-            <div className="flex flex-col justify-end gap-2">
-              <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Hourly Rate Divisors (days / hrs)
+              </label>
+              <div className="flex gap-2">
                 <input
-                  type="checkbox"
-                  checked={settingsDraft.monetaryEstimatesEnabled}
+                  type="number"
+                  step="1"
+                  min="1"
+                  max="366"
+                  value={settingsDraft.hourlyRateDivisorDays}
                   onChange={(e) =>
                     setSettingsDraft((s) => ({
                       ...s,
-                      monetaryEstimatesEnabled: e.target.checked,
+                      hourlyRateDivisorDays: Math.max(1, Number(e.target.value) || 26),
                     }))
                   }
+                  aria-label="Hourly rate divisor days"
+                  className="w-full rounded-lg border border-slate-200 px-2 py-2 font-mono text-xs"
                 />
-                Enable monetary estimates (Basic ÷ {settingsDraft.hourlyRateDivisorDays} ÷ {settingsDraft.hourlyRateDivisorHours})
-              </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0.5"
+                  max="24"
+                  value={settingsDraft.hourlyRateDivisorHours}
+                  onChange={(e) =>
+                    setSettingsDraft((s) => ({
+                      ...s,
+                      hourlyRateDivisorHours: Math.max(0.5, Number(e.target.value) || 8),
+                    }))
+                  }
+                  aria-label="Hourly rate divisor hours"
+                  className="w-full rounded-lg border border-slate-200 px-2 py-2 font-mono text-xs"
+                />
+              </div>
+            </div>
+            <div className="sm:col-span-2 lg:col-span-4 flex flex-wrap items-center justify-between gap-3 pt-1">
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={settingsDraft.monetaryEstimatesEnabled}
+                    onChange={(e) =>
+                      setSettingsDraft((s) => ({
+                        ...s,
+                        monetaryEstimatesEnabled: e.target.checked,
+                      }))
+                    }
+                  />
+                  Enable monetary estimates (Basic ÷ {settingsDraft.hourlyRateDivisorDays} ÷ {settingsDraft.hourlyRateDivisorHours})
+                </label>
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={settingsDraft.deductLatenessAutomatically}
+                    onChange={(e) =>
+                      setSettingsDraft((s) => ({
+                        ...s,
+                        deductLatenessAutomatically: e.target.checked,
+                      }))
+                    }
+                  />
+                  Deduct lateness automatically (separate from manual tracking)
+                </label>
+              </div>
               <button
                 type="button"
                 onClick={() => onSaveCalculationSettings(settingsDraft)}
-                className="rounded-lg bg-teal-700 px-3 py-2 text-xs font-semibold text-white hover:bg-teal-800"
+                className="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800"
               >
                 Save Calculation Settings
               </button>
@@ -717,6 +911,19 @@ export function ReportsView({
                 ))}
               </div>
             </form>
+            {bpFormError && (
+              <div className="rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                {bpFormError}
+              </div>
+            )}
+            {!result.balancingValidation.valid && (
+              <div className="rounded border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-900 space-y-0.5">
+                <div className="font-semibold">Balancing exception validation error(s):</div>
+                {result.balancingValidation.errors.map((err, i) => (
+                  <div key={i}>• {err}</div>
+                ))}
+              </div>
+            )}
             {balancingPeriods.length > 0 && (
               <div className="divide-y divide-slate-200 rounded border border-slate-200 text-xs">
                 {balancingPeriods.map((bp) => (
@@ -981,8 +1188,11 @@ export function ReportsView({
                 <th className="px-2.5 py-3 text-xs font-semibold text-slate-700 text-right whitespace-nowrap">
                   PH ×3
                 </th>
-                <th className="px-2.5 py-3 text-xs font-semibold text-slate-700 text-center whitespace-nowrap">
-                  RL E/T/B
+                <th
+                  className="px-2.5 py-3 text-xs font-semibold text-slate-700 text-center whitespace-nowrap"
+                  title="Opening / Earned / Taken / Closing RL balance as of period end date"
+                >
+                  RL O/E/T/C
                 </th>
                 <th className="px-2.5 py-3 text-xs font-semibold text-slate-700 text-right whitespace-nowrap">
                   Late (m)
@@ -1010,9 +1220,14 @@ export function ReportsView({
                   remarks: '',
                   latenessMinutes: 0,
                 };
+                const periodApproval = getPeriodApprovalEntry(row.staff.id);
                 const drifted =
-                  meta.approvedSnapshot &&
-                  hasSnapshotDrifted(meta.approvedSnapshot, row);
+                  periodApproval.approvedSnapshot &&
+                  hasSnapshotDrifted(
+                    periodApproval.approvedSnapshot,
+                    row,
+                    calculationSettings
+                  );
                 const cellClass = (mins: number | null) =>
                   mins === null
                     ? 'text-amber-800'
@@ -1102,7 +1317,7 @@ export function ReportsView({
                       {formatHoursOrStatus(row.phAboveMinutes)}
                     </td>
                     <td className="px-2.5 py-2.5 text-center font-mono tabular-nums whitespace-nowrap text-slate-800">
-                      {row.rlEarnedCount}/{row.rlTakenCount}/{row.rlBalanceCount}
+                      {row.rlOpeningCount}/{row.rlEarnedCount}/{row.rlTakenCount}/{row.rlClosingCount}
                     </td>
 
                     <td className="px-2.5 py-2.5 text-right font-mono">
@@ -1152,7 +1367,7 @@ export function ReportsView({
                     <td className="px-2.5 py-2.5">
                       {isManager ? (
                         <select
-                          value={meta.approval}
+                          value={periodApproval.approval}
                           onChange={(e) =>
                             handleApprovalChange(
                               row,
@@ -1161,30 +1376,48 @@ export function ReportsView({
                           }
                           aria-label={`Approval for ${row.staff.nickName}`}
                           className={`w-full rounded-md border px-2 py-1 text-xs font-medium focus:outline-none ${
-                            meta.approval === 'Approved'
+                            periodApproval.approval === 'Approved'
                               ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                              : meta.approval === 'Needs Review'
+                              : periodApproval.approval === 'Needs Review'
                               ? 'border-amber-300 bg-amber-50 text-amber-900'
                               : 'border-slate-200 bg-white text-slate-700'
                           }`}
                         >
                           <option value="Pending">Pending</option>
-                          <option value="Approved">Approved</option>
+                          <option value="Approved">
+                            {row.approvalBlocked ? 'Approved (Blocked — Override)' : 'Approved'}
+                          </option>
                           <option value="Needs Review">Needs Review</option>
                         </select>
                       ) : (
                         <span className="font-medium text-slate-700">
-                          {meta.approval}
+                          {periodApproval.approval}
                         </span>
+                      )}
+                      {row.approvalBlocked && periodApproval.approval !== 'Approved' && (
+                        <div
+                          className="text-[10px] text-rose-700 mt-0.5 truncate max-w-[155px]"
+                          title={row.approvalBlockers.join(' | ')}
+                        >
+                          Blocked ({row.approvalBlockers.length}): {row.approvalBlockers[0]}
+                        </div>
+                      )}
+                      {periodApproval.approvalOverride && periodApproval.approval === 'Approved' && (
+                        <div
+                          className="text-[10px] text-amber-800 mt-0.5 truncate max-w-[155px]"
+                          title={`Override reason: ${periodApproval.approvalOverride.reason}`}
+                        >
+                          Override approved
+                        </div>
                       )}
                       {drifted && (
                         <div className="text-[10px] text-rose-700 mt-0.5">
                           Changed since approval
                         </div>
                       )}
-                      {meta.needsReviewReason && meta.approval === 'Needs Review' && (
-                        <div className="text-[10px] text-amber-800 mt-0.5 truncate max-w-[140px]" title={meta.needsReviewReason}>
-                          {meta.needsReviewReason}
+                      {periodApproval.needsReviewReason && periodApproval.approval === 'Needs Review' && (
+                        <div className="text-[10px] text-amber-800 mt-0.5 truncate max-w-[140px]" title={periodApproval.needsReviewReason}>
+                          {periodApproval.needsReviewReason}
                         </div>
                       )}
                     </td>
@@ -1300,11 +1533,77 @@ export function ReportsView({
         </div>
       )}
 
+      {/* Blocked Normal Approval / Audited Manager Override Modal */}
+      {approvalGateRow && isManager && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          onClick={() => setApprovalGateRow(null)}
+        >
+          <form
+            onSubmit={handleConfirmOverrideApproval}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg rounded-xl border border-rose-200 bg-white p-5 space-y-4"
+          >
+            <div className="flex items-start justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-sm font-semibold text-rose-900">
+                  Normal Approval Blocked — {approvalGateRow.staff.nickName}
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Resolve these issues before final approval, or provide a mandatory manager override reason for the audit record.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setApprovalGateRow(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <ul className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900 list-disc pl-6 space-y-1 max-h-48 overflow-auto">
+              {approvalGateRow.approvalBlockers.map((msg, i) => (
+                <li key={i}>{msg}</li>
+              ))}
+            </ul>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Manager Override Reason (required to bypass blockers) *
+              </label>
+              <input
+                type="text"
+                required
+                value={approvalOverrideReason}
+                onChange={(e) => setApprovalOverrideReason(e.target.value)}
+                placeholder="e.g. Verified externally; holiday calendar update pending"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setApprovalGateRow(null)}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700"
+              >
+                Keep Blocked
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800"
+              >
+                Override &amp; Approve (Audited)
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Per-Staff Breakdown Modal */}
       {breakdownRow && (
         <StaffBreakdownModal
           row={breakdownRow}
-          approvedSnapshot={staffMonthMeta[breakdownRow.staff.id]?.approvedSnapshot}
+          approvedSnapshot={getPeriodApprovalEntry(breakdownRow.staff.id).approvedSnapshot}
+          currentSettings={calculationSettings}
           onClose={() => setBreakdownStaffId(null)}
         />
       )}

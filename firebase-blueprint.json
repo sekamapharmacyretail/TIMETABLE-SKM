@@ -104,7 +104,7 @@
         },
         "calculationSettings": {
           "type": "object",
-          "description": "Active RMS calculation settings (reference hours method, leave source, OT multipliers, PH threshold, monetary estimate toggle)."
+          "description": "Active RMS calculation settings (reference hours method, leave source, separate paid/unpaid leave OT treatments, overnight PH boundary policy, OT multipliers, PH threshold, monetary estimate toggle & divisors, outlet region)."
         },
         "calculationRuleHistory": {
           "type": "array",
@@ -169,7 +169,7 @@
         },
         "staffMonthMeta": {
           "type": "object",
-          "description": "Map of staffId -> { approval, remarks, latenessMinutes, referenceOverride, approvedSnapshot, needsReviewReason }."
+          "description": "Map of staffId -> { approval, remarks, latenessMinutes, referenceOverride, approvedSnapshot, needsReviewReason, approvalOverride, periodApprovals } where periodApprovals stores period-keyed approvals and compact daily breakdown snapshots."
         },
         "monthRemarks": {
           "type": "string",

@@ -1,7 +1,11 @@
 import {
+  ApprovalOverrideRecord,
   BalancingPeriodException,
   CalculationSettings,
+  CompactSnapshotDay,
   DateScheduleOverride,
+  OvernightPhPolicy,
+  PaidLeaveOtTreatment,
   PeriodReportSnapshotSummary,
   PublicHoliday,
   ReferenceHoursMethod,
@@ -12,6 +16,7 @@ import {
   ShiftCodeConfig,
   StaffMember,
   StaffMonthMeta,
+  UnpaidLeaveOtTreatment,
   WeekdayKey,
   WeekdayScheduleTemplate,
 } from '../types/timetable';
@@ -21,8 +26,192 @@ import {
   getSaturdayOfWeek,
   getSundayOfWeek,
   getWeekdayKey,
+  isValidIsoDate,
   WEEKDAY_KEYS,
 } from './dateHelpers';
+
+export const MAX_BALANCING_PERIOD_DAYS = 42; // Up to 6 complete weeks
+
+export function resolvePaidLeaveOtTreatment(
+  settings: CalculationSettings
+): PaidLeaveOtTreatment {
+  return (
+    settings.paidLeaveOtTreatment ??
+    settings.leaveOtTreatment ??
+    'reduces_requirement'
+  );
+}
+
+export function resolveUnpaidLeaveOtTreatment(
+  settings: CalculationSettings
+): UnpaidLeaveOtTreatment {
+  // Default NEVER silently reduces OT threshold when unpaid leave is taken
+  return settings.unpaidLeaveOtTreatment ?? 'full_target_worked_only';
+}
+
+export function resolveOvernightPhPolicy(
+  settings: CalculationSettings
+): OvernightPhPolicy {
+  return settings.overnightPhPolicy ?? 'start_date_basis';
+}
+
+export interface BalancingPeriodValidationResult {
+  valid: boolean;
+  errors: string[];
+  errorsById: Record<string, string[]>;
+}
+
+/**
+ * Validates balancing period exceptions for reversed dates, unsupported lengths,
+ * empty staff assignments, negative references, and overlapping ranges for the same staff.
+ */
+export function validateBalancingPeriods(
+  balancingPeriods: BalancingPeriodException[]
+): BalancingPeriodValidationResult {
+  const errors: string[] = [];
+  const errorsById: Record<string, string[]> = {};
+
+  const addErr = (id: string, msg: string) => {
+    errors.push(msg);
+    if (!errorsById[id]) errorsById[id] = [];
+    errorsById[id].push(msg);
+  };
+
+  for (const bp of balancingPeriods) {
+    if (!isValidIsoDate(bp.startDate) || !isValidIsoDate(bp.endDate)) {
+      addErr(
+        bp.id,
+        `Balancing exception "${bp.reason || bp.id}" has invalid ISO date(s) (${bp.startDate} to ${bp.endDate}).`
+      );
+      continue;
+    }
+    if (bp.startDate > bp.endDate) {
+      addErr(
+        bp.id,
+        `Balancing exception "${bp.reason || bp.id}" has reversed dates (${bp.startDate} is after ${bp.endDate}).`
+      );
+      continue;
+    }
+    const dayCount = buildDateRangeDays(bp.startDate, bp.endDate).length;
+    if (dayCount === 0 || dayCount > MAX_BALANCING_PERIOD_DAYS) {
+      addErr(
+        bp.id,
+        `Balancing exception "${bp.reason || bp.id}" length (${dayCount} day(s)) exceeds maximum supported ${MAX_BALANCING_PERIOD_DAYS} days.`
+      );
+    }
+    if (!bp.staffIds || bp.staffIds.length === 0) {
+      addErr(
+        bp.id,
+        `Balancing exception "${bp.reason || bp.id}" must assign at least one staff member.`
+      );
+    }
+    if (
+      typeof bp.combinedReferenceMinutes !== 'number' ||
+      !Number.isFinite(bp.combinedReferenceMinutes) ||
+      bp.combinedReferenceMinutes < 0
+    ) {
+      addErr(
+        bp.id,
+        `Balancing exception "${bp.reason || bp.id}" has invalid combined target hours.`
+      );
+    }
+  }
+
+  // Check overlapping valid ranges for the same staff member
+  for (let i = 0; i < balancingPeriods.length; i++) {
+    const a = balancingPeriods[i];
+    if (!isValidIsoDate(a.startDate) || !isValidIsoDate(a.endDate) || a.startDate > a.endDate) {
+      continue;
+    }
+    for (let j = i + 1; j < balancingPeriods.length; j++) {
+      const b = balancingPeriods[j];
+      if (!isValidIsoDate(b.startDate) || !isValidIsoDate(b.endDate) || b.startDate > b.endDate) {
+        continue;
+      }
+      const datesOverlap = a.startDate <= b.endDate && b.startDate <= a.endDate;
+      if (!datesOverlap) continue;
+      const sharedStaff = a.staffIds.filter((id) => b.staffIds.includes(id));
+      if (sharedStaff.length > 0) {
+        const msg = `Overlapping balancing exceptions (${a.startDate}..${a.endDate} and ${b.startDate}..${b.endDate}) for staff ID(s): ${sharedStaff.join(', ')}.`;
+        addErr(a.id, msg);
+        addErr(b.id, msg);
+      }
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    errorsById,
+  };
+}
+
+export interface OvernightShiftSplit {
+  crossesMidnight: boolean;
+  startDateIso: string;
+  nextDateIso: string;
+  preGrossMinutes: number;
+  postGrossMinutes: number;
+  breakMinutesDeductedOnce: number;
+  preNetMinutes: number;
+  postNetMinutes: number;
+  totalNetMinutes: number;
+}
+
+/**
+ * Splits an overnight shift across midnight while deducting unpaid break ONCE only.
+ */
+export function splitOvernightShiftMinutes(
+  cfg: ShiftCodeConfig,
+  startDateIso: string
+): OvernightShiftSplit | null {
+  const s = cfg.startTime ? parseTimeToMinutes(cfg.startTime) : null;
+  const e = cfg.endTime ? parseTimeToMinutes(cfg.endTime) : null;
+  if (s === null || e === null) return null;
+
+  const crossesMidnight = e < s || (e === s && Boolean(cfg.isOvernight)) || Boolean(cfg.isOvernight && e <= s);
+  if (!crossesMidnight) return null;
+
+  const preGrossMinutes = 1440 - s;
+  const postGrossMinutes = e;
+  const grossTotal = preGrossMinutes + postGrossMinutes;
+
+  const rawBreak =
+    typeof cfg.unpaidBreakMinutes === 'number' &&
+    Number.isFinite(cfg.unpaidBreakMinutes) &&
+    cfg.unpaidBreakMinutes >= 0
+      ? Math.round(cfg.unpaidBreakMinutes)
+      : 0;
+
+  // If explicit netWorkingMinutes is configured and differs, infer effective break once
+  const totalNetMinutes =
+    typeof cfg.netWorkingMinutes === 'number' &&
+    Number.isFinite(cfg.netWorkingMinutes) &&
+    cfg.netWorkingMinutes >= 0
+      ? Math.round(cfg.netWorkingMinutes)
+      : Math.max(0, grossTotal - rawBreak);
+
+  const breakMinutesDeductedOnce = Math.max(0, grossTotal - totalNetMinutes);
+
+  // Deduct unpaid break ONCE deterministically (pre-midnight first, remainder post-midnight)
+  const breakFromPre = Math.min(preGrossMinutes, breakMinutesDeductedOnce);
+  const breakFromPost = Math.max(0, breakMinutesDeductedOnce - breakFromPre);
+
+  const preNetMinutes = Math.max(0, preGrossMinutes - breakFromPre);
+  const postNetMinutes = Math.max(0, postGrossMinutes - breakFromPost);
+
+  return {
+    crossesMidnight: true,
+    startDateIso,
+    nextDateIso: addDaysIso(startDateIso, 1),
+    preGrossMinutes,
+    postGrossMinutes,
+    breakMinutesDeductedOnce,
+    preNetMinutes,
+    postNetMinutes,
+    totalNetMinutes: preNetMinutes + postNetMinutes,
+  };
+}
 
 // --- Integer-minute helpers (no floating-point accumulation drift) ---
 
@@ -309,6 +498,7 @@ export interface DailyCalculationRow {
   rlEarnedHolidayId?: string;
   rlTakenHolidayId?: string;
   rlStatus?: 'earned' | 'taken' | 'duplicate_blocked' | 'unlinked';
+  overnightNote?: string;
   warnings: string[];
   missingConfigReasons: string[];
   inPeriod: boolean;
@@ -349,8 +539,10 @@ export interface StaffPeriodReportRow {
   normalOtMinutes: number | null;
   phWithinMinutes: number | null;
   phAboveMinutes: number | null;
+  rlOpeningCount: number;
   rlEarnedCount: number;
   rlTakenCount: number;
+  rlClosingCount: number;
   rlBalanceCount: number;
   latenessMinutes: number;
   status: 'ok' | 'needs_configuration' | 'provisional';
@@ -358,6 +550,8 @@ export interface StaffPeriodReportRow {
   provisionalReasons: string[];
   warnings: string[];
   missingConfigReasons: string[];
+  approvalBlocked: boolean;
+  approvalBlockers: string[];
   dailyBreakdown: DailyCalculationRow[];
   monetaryEstimate: StaffMonetaryEstimate | null;
 }
@@ -368,6 +562,7 @@ export interface PeriodCalculationResult {
   holidayCount: number;
   rows: StaffPeriodReportRow[];
   totalUlOccurrences: number;
+  balancingValidation: BalancingPeriodValidationResult;
 }
 
 interface InternalDayEval {
@@ -384,6 +579,8 @@ interface InternalDayEval {
   phOffCreditMinutes: number | null;
   unpaidMinutes: number | null;
   isPhWork: boolean;
+  nonPhWorkedMinutes: number | null;
+  phWorkSlotOffsetMinutes: number;
   phWorkWithin: number;
   phWorkAbove: number;
   ordinaryMinutes: number;
@@ -391,6 +588,7 @@ interface InternalDayEval {
   rlEarnedHolidayId?: string;
   rlTakenHolidayId?: string;
   rlStatus?: 'earned' | 'taken' | 'duplicate_blocked' | 'unlinked';
+  overnightNote?: string;
   warnings: string[];
   missingConfigReasons: string[];
 }
@@ -560,6 +758,11 @@ export function calculatePeriodReport(params: {
     settings.defaultOutletRegion
   );
 
+  const balancingValidation = validateBalancingPeriods(balancingPeriods);
+  const paidLeaveOtMode = resolvePaidLeaveOtTreatment(settings);
+  const unpaidLeaveOtMode = resolveUnpaidLeaveOtTreatment(settings);
+  const overnightPolicy = resolveOvernightPhPolicy(settings);
+
   const loadedMonthsSet = loadedMonthKeys ? new Set(loadedMonthKeys) : null;
   const includedStaff = staffList.filter((s) =>
     shouldIncludeStaffInPeriod(s, period)
@@ -572,16 +775,31 @@ export function calculatePeriodReport(params: {
     const staffBalancing = balancingPeriods.filter((bp) =>
       bp.staffIds.includes(staff.id)
     );
+    const validStaffBalancing = staffBalancing.filter(
+      (bp) => !(balancingValidation.errorsById[bp.id]?.length)
+    );
 
     const warnings = new Set<string>();
     const missingConfigReasons = new Set<string>();
     const provisionalReasons = new Set<string>();
+    const criticalBlockers = new Set<string>();
 
-    // Determine complete evaluation window: cover period + boundary Sun–Sat weeks + intersecting balancing periods
+    // Record any invalid/overlapping balancing exceptions affecting this staff member
+    for (const bp of staffBalancing) {
+      const bpErrors = balancingValidation.errorsById[bp.id];
+      if (bpErrors && bpErrors.length > 0) {
+        bpErrors.forEach((err) => {
+          warnings.add(err);
+          criticalBlockers.add(err);
+        });
+      }
+    }
+
+    // Determine complete evaluation window: cover period + boundary Sun–Sat weeks + intersecting VALID balancing periods
     let evalStart = getSundayOfWeek(period.startDate);
     let evalEnd = getSaturdayOfWeek(period.endDate);
 
-    for (const bp of staffBalancing) {
+    for (const bp of validStaffBalancing) {
       if (bp.endDate >= period.startDate && bp.startDate <= period.endDate) {
         if (bp.startDate < evalStart) evalStart = bp.startDate;
         if (bp.endDate > evalEnd) evalEnd = bp.endDate;
@@ -590,43 +808,96 @@ export function calculatePeriodReport(params: {
 
     const evalDays = buildDateRangeDays(evalStart, evalEnd);
 
-    // Track earned rest-day PH entitlements (both inside eval window and historic referenced links)
+    // --- RL Balances strictly as of period.endDate (opening + earned - taken = closing) ---
+    // Earned: all applicable rest-day public holidays on or before period.endDate where staff is employed
     const earnedHolidayIds = new Set<string>();
     const earnedHolidayById = new Map<string, PublicHoliday>();
-    const consumedHolidayIds = new Set<string>();
+    let rlOpeningEarnedCount = 0;
+    let rlOpeningTakenCount = 0;
     let rlEarnedInPeriodCount = 0;
     let rlTakenInPeriodCount = 0;
 
-    // Pre-mark prior earned rest-day holidays referenced by links (for cross-month RL taken)
-    for (const link of staffLinks) {
-      if (link.holidayId && link.holidayDate) {
-        const hol = holidays.find((h) => h.id === link.holidayId);
-        if (hol) {
-          const sched = getScheduledMinutesForDate({
-            staff,
-            dateIso: hol.date,
-            dateOverrides: dateScheduleOverrides,
-          });
-          if (sched.minutes === 0) {
-            earnedHolidayIds.add(hol.id);
-            earnedHolidayById.set(hol.id, hol);
+    for (const hol of holidays) {
+      if (!isValidIsoDate(hol.date)) continue;
+      // Future entitlements strictly excluded as of period.endDate
+      if (hol.date > period.endDate) continue;
+
+      const matched = findApplicableHoliday(
+        hol.date,
+        [hol],
+        staff.outletRegion,
+        settings.defaultOutletRegion
+      );
+      if (!matched) continue;
+      if (!isStaffEmployedOnDate(staff, hol.date)) continue;
+
+      const sched = getScheduledMinutesForDate({
+        staff,
+        dateIso: hol.date,
+        dateOverrides: dateScheduleOverrides,
+      });
+      if (sched.minutes === 0) {
+        if (!earnedHolidayIds.has(hol.id)) {
+          earnedHolidayIds.add(hol.id);
+          earnedHolidayById.set(hol.id, hol);
+          if (hol.date < period.startDate) {
+            rlOpeningEarnedCount += 1;
+          } else if (hol.date >= period.startDate && hol.date <= period.endDate) {
+            rlEarnedInPeriodCount += 1;
           }
         }
       }
     }
 
-    // Track prior consumptions OUTSIDE current eval window to prevent duplicate RL across months
+    // Track confirmed RL consumptions strictly reconciled against saved RL entries
+    const consumedHolidayIds = new Set<string>();
+    const consumedHolidayDateById = new Map<string, string>();
     const sortedLinks = [...staffLinks]
-      .filter((l) => l.takenDate)
+      .filter((l) => Boolean(l.takenDate))
       .sort((a, b) => (a.takenDate ?? '').localeCompare(b.takenDate ?? ''));
 
+    // Reconcile links prior to evalStart
     for (const link of sortedLinks) {
-      if (!link.takenDate) continue;
-      if (link.takenDate < evalStart) {
-        // Only mark prior consumption if it pointed to an earned holiday
-        if (earnedHolidayIds.has(link.holidayId)) {
-          consumedHolidayIds.add(link.holidayId);
+      if (!link.takenDate || link.takenDate >= evalStart) continue;
+      const mKey = link.takenDate.slice(0, 7);
+      const earnedHol = earnedHolidayById.get(link.holidayId);
+
+      if (!earnedHol || earnedHol.date > period.endDate) {
+        if (link.takenDate < period.startDate) {
+          const msg = `Prior RL link on ${link.takenDate} references holiday ${link.holidayDate}, which is not an earned rest-day holiday as of ${period.endDate}.`;
+          warnings.add(msg);
+          criticalBlockers.add(msg);
         }
+        continue;
+      }
+
+      if (loadedMonthsSet && !loadedMonthsSet.has(mKey)) {
+        provisionalReasons.add(
+          `Prior RL consumption on ${link.takenDate} cannot be reconciled because month ${mKey} is not loaded.`
+        );
+        continue;
+      }
+
+      const savedCode = staffRow[link.takenDate] ?? '';
+      const savedCfg = savedCode ? configMap[savedCode] : undefined;
+      if (!savedCode || savedCfg?.category !== 'replacement_leave') {
+        warnings.add(
+          `Stale prior RL link on ${link.takenDate} ignored: saved schedule cell is "${savedCode || 'empty'}", not an RL code.`
+        );
+        continue;
+      }
+
+      if (consumedHolidayIds.has(link.holidayId)) {
+        const msg = `Duplicate prior RL claim on ${link.takenDate}: holiday ${link.holidayDate} was already claimed on ${consumedHolidayDateById.get(link.holidayId)}.`;
+        warnings.add(msg);
+        criticalBlockers.add(msg);
+        continue;
+      }
+
+      consumedHolidayIds.add(link.holidayId);
+      consumedHolidayDateById.set(link.holidayId, link.takenDate);
+      if (link.takenDate < period.startDate) {
+        rlOpeningTakenCount += 1;
       }
     }
 
@@ -669,6 +940,8 @@ export function calculatePeriodReport(params: {
           phOffCreditMinutes: 0,
           unpaidMinutes: 0,
           isPhWork: false,
+          nonPhWorkedMinutes: 0,
+          phWorkSlotOffsetMinutes: 0,
           phWorkWithin: 0,
           phWorkAbove: 0,
           ordinaryMinutes: 0,
@@ -698,27 +971,21 @@ export function calculatePeriodReport(params: {
       let phOffCreditMinutes: number | null = 0;
       let unpaidMinutes: number | null = 0;
       let isPhWork = false;
+      let nonPhWorkedMinutes: number | null = 0;
+      let phWorkSlotOffsetMinutes = 0;
       let phWorkWithin = 0;
       let phWorkAbove = 0;
       let rlEarnedHolidayId: string | undefined;
       let rlTakenHolidayId: string | undefined;
       let rlStatus: InternalDayEval['rlStatus'];
 
-      // Rest day falling on an applicable public holiday earns RL entitlement
-      if (holiday && schedInfo.minutes === 0) {
-        if (!earnedHolidayIds.has(holiday.id)) {
-          earnedHolidayIds.add(holiday.id);
-          earnedHolidayById.set(holiday.id, holiday);
-        }
+      // Rest day falling on an applicable public holiday earns RL entitlement (already counted above)
+      if (holiday && schedInfo.minutes === 0 && earnedHolidayIds.has(holiday.id)) {
         rlEarnedHolidayId = holiday.id;
         rlStatus = 'earned';
-        if (inPeriod) {
-          rlEarnedInPeriodCount += 1;
-        }
       }
 
       if (!code) {
-        // Unassigned employed day (inside period flag as warning only)
         if (inPeriod && schedInfo.minutes === null) {
           dayMissing.push(`No weekday schedule template for ${d.dateIso}.`);
         }
@@ -727,16 +994,18 @@ export function calculatePeriodReport(params: {
         paidLeaveMinutes = null;
         phOffCreditMinutes = null;
         unpaidMinutes = null;
+        nonPhWorkedMinutes = null;
         dayMissing.push(
           `Shift code "${code}" on ${d.dateIso} needs configuration (assign category & hours).`
         );
       } else if (cfg.category === 'public_holiday_off') {
         if (!holiday) {
-          dayWarnings.push(
-            `PH code "${code}" on ${d.dateIso} is missing from the public holiday calendar.`
-          );
-        }
-        if (schedInfo.minutes === null) {
+          // Finding #2: NEVER silently grant PH-off credit for an unregistered holiday!
+          phOffCreditMinutes = null;
+          const unresolvedMsg = `Unresolved PH code "${code}" on ${d.dateIso}: date is missing from the public holiday calendar. Register the holiday or correct the code before approval.`;
+          dayWarnings.push(unresolvedMsg);
+          dayMissing.push(unresolvedMsg);
+        } else if (schedInfo.minutes === null) {
           phOffCreditMinutes = null;
           dayMissing.push(
             `PH off "${code}" on ${d.dateIso} needs a weekday schedule template (or date override).`
@@ -744,7 +1013,7 @@ export function calculatePeriodReport(params: {
         } else if (schedInfo.minutes === 0) {
           // PH falls on normal rest day -> 0 direct paid hours; RL entitlement recorded above
           phOffCreditMinutes = 0;
-          if (!rlEarnedHolidayId && holiday) {
+          if (!rlEarnedHolidayId) {
             rlEarnedHolidayId = holiday.id;
             rlStatus = 'earned';
           }
@@ -752,29 +1021,29 @@ export function calculatePeriodReport(params: {
           phOffCreditMinutes = schedInfo.minutes;
         }
       } else if (cfg.category === 'replacement_leave') {
-        // Must be linked to an earned rest-day PH holiday; prevent duplicate consumption
         const link = sortedLinks.find((l) => l.takenDate === d.dateIso);
         if (!link) {
           paidLeaveMinutes = null;
           rlStatus = 'unlinked';
-          dayWarnings.push(
-            `RL "${code}" on ${d.dateIso} is not linked to an earned rest-day holiday.`
-          );
+          const msg = `RL "${code}" on ${d.dateIso} is not linked to an earned rest-day holiday.`;
+          dayWarnings.push(msg);
           dayMissing.push(
             `RL on ${d.dateIso} needs to be linked to an original rest-day holiday.`
           );
+          if (inPeriod) criticalBlockers.add(msg);
         } else if (!earnedHolidayIds.has(link.holidayId)) {
           paidLeaveMinutes = 0;
           rlStatus = 'unlinked';
-          dayWarnings.push(
-            `RL link on ${d.dateIso} references holiday ${link.holidayDate}, which is not an earned rest-day holiday for ${staff.nickName}.`
-          );
+          const msg = `RL link on ${d.dateIso} references holiday ${link.holidayDate}, which is not an earned rest-day holiday for ${staff.nickName} as of ${period.endDate}.`;
+          dayWarnings.push(msg);
+          if (inPeriod) criticalBlockers.add(msg);
         } else if (consumedHolidayIds.has(link.holidayId)) {
           paidLeaveMinutes = 0;
           rlStatus = 'duplicate_blocked';
-          dayWarnings.push(
-            `Duplicate RL blocked on ${d.dateIso}: holiday ${link.holidayDate} was already claimed.`
-          );
+          const prevDate = consumedHolidayDateById.get(link.holidayId) ?? 'earlier date';
+          const msg = `Duplicate RL blocked on ${d.dateIso}: holiday ${link.holidayDate} was already claimed on ${prevDate}.`;
+          dayWarnings.push(msg);
+          if (inPeriod) criticalBlockers.add(msg);
         } else {
           const eff = calculateEffectiveCodeMinutes({
             cfg,
@@ -787,9 +1056,12 @@ export function calculatePeriodReport(params: {
           } else {
             paidLeaveMinutes = eff.paidLeaveMinutes;
             consumedHolidayIds.add(link.holidayId);
+            consumedHolidayDateById.set(link.holidayId, d.dateIso);
             rlTakenHolidayId = link.holidayId;
             rlStatus = 'taken';
-            if (inPeriod) {
+            if (d.dateIso < period.startDate) {
+              rlOpeningTakenCount += 1;
+            } else if (inPeriod) {
               rlTakenInPeriodCount += 1;
             }
           }
@@ -806,12 +1078,21 @@ export function calculatePeriodReport(params: {
         actualMinutes = eff.actualMinutes;
         paidLeaveMinutes = eff.paidLeaveMinutes;
         unpaidMinutes = eff.unpaidMinutes;
+        nonPhWorkedMinutes = cfg.category === 'working_shift' ? eff.actualMinutes : 0;
 
-        // Working shift on an applicable public holiday date = PH work (NOT normal OT!)
-        if (cfg.category === 'working_shift' && holiday && actualMinutes !== null) {
-          isPhWork = true;
-          phWorkWithin = Math.min(actualMinutes, settings.phWorkThresholdMinutes);
-          phWorkAbove = Math.max(0, actualMinutes - settings.phWorkThresholdMinutes);
+        // Standard PH-work classification (overnight split_by_actual_date handled in post-pass below)
+        if (cfg.category === 'working_shift' && actualMinutes !== null) {
+          const overnightSplit =
+            overnightPolicy === 'split_by_actual_date'
+              ? splitOvernightShiftMinutes(cfg, d.dateIso)
+              : null;
+          if (!overnightSplit && holiday) {
+            isPhWork = true;
+            nonPhWorkedMinutes = 0;
+            phWorkSlotOffsetMinutes = schedInfo.minutes ?? 0;
+            phWorkWithin = Math.min(actualMinutes, settings.phWorkThresholdMinutes);
+            phWorkAbove = Math.max(0, actualMinutes - settings.phWorkThresholdMinutes);
+          }
         }
       }
 
@@ -834,6 +1115,8 @@ export function calculatePeriodReport(params: {
         phOffCreditMinutes,
         unpaidMinutes,
         isPhWork,
+        nonPhWorkedMinutes,
+        phWorkSlotOffsetMinutes,
         phWorkWithin,
         phWorkAbove,
         ordinaryMinutes: 0,
@@ -846,8 +1129,102 @@ export function calculatePeriodReport(params: {
       });
     }
 
+    // --- Overnight PH-boundary post-pass (Finding #8) ---
+    if (overnightPolicy === 'split_by_actual_date') {
+      const phMinutesAccumByDate = new Map<string, number>();
+      const overnightNoteByDate = new Map<string, string[]>();
+
+      const pushOvernightNote = (iso: string, note: string) => {
+        const arr = overnightNoteByDate.get(iso) ?? [];
+        arr.push(note);
+        overnightNoteByDate.set(iso, arr);
+      };
+
+      for (const d of evalDays) {
+        const ev = dayEvals.get(d.dateIso);
+        if (!ev || !ev.employed || ev.category !== 'working_shift' || !ev.code) continue;
+        const cfg = configMap[ev.code];
+        if (!cfg) continue;
+
+        const split = splitOvernightShiftMinutes(cfg, d.dateIso);
+        if (!split) continue;
+
+        const startHol = findApplicableHoliday(
+          split.startDateIso,
+          holidays,
+          staff.outletRegion,
+          settings.defaultOutletRegion
+        );
+        const nextHol = findApplicableHoliday(
+          split.nextDateIso,
+          holidays,
+          staff.outletRegion,
+          settings.defaultOutletRegion
+        );
+
+        let nonPhPortion = 0;
+        let phPortionFromThisShift = 0;
+
+        if (startHol && split.preNetMinutes > 0) {
+          phMinutesAccumByDate.set(
+            split.startDateIso,
+            (phMinutesAccumByDate.get(split.startDateIso) ?? 0) + split.preNetMinutes
+          );
+          phPortionFromThisShift += split.preNetMinutes;
+        } else {
+          nonPhPortion += split.preNetMinutes;
+        }
+
+        if (nextHol && split.postNetMinutes > 0) {
+          phMinutesAccumByDate.set(
+            split.nextDateIso,
+            (phMinutesAccumByDate.get(split.nextDateIso) ?? 0) + split.postNetMinutes
+          );
+          phPortionFromThisShift += split.postNetMinutes;
+          pushOvernightNote(
+            split.nextDateIso,
+            `${formatMinutesAsHours(split.postNetMinutes)} hr PH work carried from overnight shift ${cfg.code} started ${split.startDateIso}.`
+          );
+        } else {
+          nonPhPortion += split.postNetMinutes;
+        }
+
+        // Ensure break & net hours are counted ONCE only
+        ev.actualMinutes = split.totalNetMinutes;
+        ev.nonPhWorkedMinutes = nonPhPortion;
+        ev.phWorkSlotOffsetMinutes = Math.min(
+          ev.scheduledMinutes ?? 0,
+          phPortionFromThisShift
+        );
+        ev.isPhWork = Boolean(startHol && split.preNetMinutes > 0 && nonPhPortion === 0);
+
+        const note = `Overnight split: ${formatMinutesAsHours(split.preNetMinutes)} hr on ${split.startDateIso} (${startHol ? 'PH' : 'non-PH'}) + ${formatMinutesAsHours(split.postNetMinutes)} hr on ${split.nextDateIso} (${nextHol ? 'PH' : 'non-PH'}); break ${formatMinutesAsHours(split.breakMinutesDeductedOnce)} hr deducted once.`;
+        pushOvernightNote(split.startDateIso, note);
+        if (split.nextDateIso > period.endDate && ev.inPeriod && nextHol) {
+          const boundaryMsg = `Overnight shift ${cfg.code} on ${split.startDateIso} spills ${formatMinutesAsHours(split.postNetMinutes)} hr into holiday ${split.nextDateIso} outside this reporting period.`;
+          ev.warnings.push(boundaryMsg);
+          warnings.add(boundaryMsg);
+        }
+      }
+
+      // Allocate PH threshold once per actual holiday date
+      for (const [phDateIso, totalPhMins] of phMinutesAccumByDate.entries()) {
+        const targetEv = dayEvals.get(phDateIso);
+        if (targetEv) {
+          targetEv.phWorkWithin = Math.min(totalPhMins, settings.phWorkThresholdMinutes);
+          targetEv.phWorkAbove = Math.max(0, totalPhMins - settings.phWorkThresholdMinutes);
+        }
+      }
+
+      for (const [iso, notes] of overnightNoteByDate.entries()) {
+        const targetEv = dayEvals.get(iso);
+        if (targetEv) {
+          targetEv.overnightNote = notes.join(' ');
+        }
+      }
+    }
+
     // --- Normal Weekly OT & Approved Balancing Periods ---
-    // Partition evalDays into either approved balancing period buckets or standard Sun–Sat weeks.
     const processedDates = new Set<string>();
     let otNeedsConfig = false;
 
@@ -886,25 +1263,31 @@ export function calculatePeriodReport(params: {
         return;
       }
 
-      // Compute offsets so PH work never causes a false normal-work shortage
-      // and leave itself is never counted as worked OT.
       let phOffset = 0;
       let leaveOffset = 0;
       let anyBucketMissingHours = false;
 
       for (const ev of bucketEvals) {
-        if (ev.actualMinutes === null || ev.paidLeaveMinutes === null || ev.phOffCreditMinutes === null || ev.unpaidMinutes === null) {
+        if (
+          ev.actualMinutes === null ||
+          ev.paidLeaveMinutes === null ||
+          ev.phOffCreditMinutes === null ||
+          ev.unpaidMinutes === null
+        ) {
           anyBucketMissingHours = true;
         }
-        if (ev.isPhWork) {
-          // Exclude PH scheduled slot from normal-work requirement
-          phOffset += ev.scheduledMinutes ?? 0;
+        if (ev.phWorkSlotOffsetMinutes > 0) {
+          phOffset += ev.phWorkSlotOffsetMinutes;
         } else if (ev.phOffCreditMinutes !== null && ev.phOffCreditMinutes > 0) {
           phOffset += ev.phOffCreditMinutes;
         }
 
-        if (settings.leaveOtTreatment === 'reduces_requirement') {
-          leaveOffset += (ev.paidLeaveMinutes ?? 0) + (ev.unpaidMinutes ?? 0);
+        // Finding #1: Separate paid-leave and unpaid-leave OT threshold settings!
+        if (paidLeaveOtMode === 'reduces_requirement') {
+          leaveOffset += ev.paidLeaveMinutes ?? 0;
+        }
+        if (unpaidLeaveOtMode === 'reduces_requirement') {
+          leaveOffset += ev.unpaidMinutes ?? 0;
         }
       }
 
@@ -916,40 +1299,37 @@ export function calculatePeriodReport(params: {
       let cumulativeNonPhWorked = 0;
 
       for (const ev of bucketEvals) {
-        if (ev.isPhWork || ev.actualMinutes === null || ev.actualMinutes === 0) {
+        const worked = ev.nonPhWorkedMinutes;
+        if (worked === null || worked === 0) {
           continue;
         }
         const before = cumulativeNonPhWorked;
-        cumulativeNonPhWorked += ev.actualMinutes;
+        cumulativeNonPhWorked += worked;
 
         if (cumulativeNonPhWorked <= remainingReq) {
-          ev.ordinaryMinutes = ev.actualMinutes;
+          ev.ordinaryMinutes = worked;
           ev.normalOtMinutes = 0;
         } else if (before >= remainingReq) {
           ev.ordinaryMinutes = 0;
-          ev.normalOtMinutes = ev.actualMinutes;
+          ev.normalOtMinutes = worked;
         } else {
           const ordinaryPart = remainingReq - before;
           ev.ordinaryMinutes = ordinaryPart;
-          ev.normalOtMinutes = ev.actualMinutes - ordinaryPart;
+          ev.normalOtMinutes = worked - ordinaryPart;
         }
       }
     };
 
-    // First process any approved balancing periods intersecting the reporting period
-    for (const bp of staffBalancing) {
+    // First process VALID approved balancing periods intersecting the reporting period (no silent truncation!)
+    for (const bp of validStaffBalancing) {
       if (bp.endDate < period.startDate || bp.startDate > period.endDate) {
         continue;
       }
-      const dates: string[] = [];
-      let cursor = bp.startDate;
-      let guard = 0;
-      while (cursor <= bp.endDate && guard < 120) {
-        dates.push(cursor);
-        processedDates.add(cursor);
-        cursor = addDaysIso(cursor, 1);
-        guard += 1;
-      }
+      const bpDays = buildDateRangeDays(bp.startDate, bp.endDate);
+      const dates = bpDays.map((day) => {
+        processedDates.add(day.dateIso);
+        return day.dateIso;
+      });
       allocateNormalOtForBucket(
         dates,
         Math.round(bp.combinedReferenceMinutes),
@@ -957,7 +1337,7 @@ export function calculatePeriodReport(params: {
       );
     }
 
-    // Then process remaining Sun–Sat weeks intersecting the reporting period
+    // Then process remaining Sun–Sat partial/full weeks intersecting the reporting period
     const weekStarts = new Set<string>();
     for (const d of periodDays) {
       weekStarts.add(getSundayOfWeek(d.dateIso));
@@ -1005,7 +1385,9 @@ export function calculatePeriodReport(params: {
         const numericWeekly = getStaffNumericWeeklyHours(staff);
         const validation = validateWeekdayTemplate(tpl, numericWeekly);
         if (!validation.valid && validation.reason) {
-          warnings.add(`Template (${tpl.effectiveFrom}): ${validation.reason}`);
+          const msg = `Template (${tpl.effectiveFrom}): ${validation.reason}`;
+          warnings.add(msg);
+          criticalBlockers.add(msg);
         }
       }
 
@@ -1029,7 +1411,6 @@ export function calculatePeriodReport(params: {
         calculatedReferenceMinutes = templateRefSum;
       }
     } else {
-      // Optional "Average calendar-day basis": weekly hours × eligible calendar days ÷ 7
       const weeklyHrs = getStaffNumericWeeklyHours(staff);
       if (employedDays === 0) {
         calculatedReferenceMinutes = 0;
@@ -1099,9 +1480,14 @@ export function calculatePeriodReport(params: {
       let otClassification: DailyCalculationRow['otClassification'] = 'unassigned';
       if (!ev.employed) otClassification = 'rest_or_na';
       else if (!ev.code) otClassification = 'unassigned';
-      else if (ev.missingConfigReasons.length > 0 && (ev.actualMinutes === null || ev.paidLeaveMinutes === null || ev.phOffCreditMinutes === null)) {
+      else if (
+        ev.missingConfigReasons.length > 0 &&
+        (ev.actualMinutes === null ||
+          ev.paidLeaveMinutes === null ||
+          ev.phOffCreditMinutes === null)
+      ) {
         otClassification = 'needs_configuration';
-      } else if (ev.isPhWork) {
+      } else if (ev.phWorkWithin > 0 || ev.phWorkAbove > 0 || ev.isPhWork) {
         if (ev.phWorkAbove > 0 && ev.phWorkWithin > 0) otClassification = 'ph_work_split';
         else if (ev.phWorkAbove > 0) otClassification = 'ph_work_x3';
         else otClassification = 'ph_work_x2';
@@ -1137,6 +1523,7 @@ export function calculatePeriodReport(params: {
         rlEarnedHolidayId: ev.rlEarnedHolidayId,
         rlTakenHolidayId: ev.rlTakenHolidayId,
         rlStatus: ev.rlStatus,
+        overnightNote: ev.overnightNote,
         warnings: ev.warnings,
         missingConfigReasons: ev.missingConfigReasons,
         inPeriod: true,
@@ -1170,7 +1557,10 @@ export function calculatePeriodReport(params: {
     const phWithinMinutes = actualMissing ? null : phWithinSum;
     const phAboveMinutes = actualMissing ? null : phAboveSum;
 
-    const rlBalanceCount = Math.max(0, earnedHolidayIds.size - consumedHolidayIds.size);
+    const rlOpeningCount = rlOpeningEarnedCount - rlOpeningTakenCount;
+    const rlClosingCount = rlOpeningCount + rlEarnedInPeriodCount - rlTakenInPeriodCount;
+    const rlBalanceCount = rlClosingCount;
+
     const latenessMinutes =
       typeof meta?.latenessMinutes === 'number' && meta.latenessMinutes >= 0
         ? Math.round(meta.latenessMinutes)
@@ -1218,6 +1608,15 @@ export function calculatePeriodReport(params: {
         ? 'provisional'
         : 'ok';
 
+    // Finding #3: Aggregate ALL blocking reasons preventing normal final approval
+    const approvalBlockerSet = new Set<string>([
+      ...missingConfigReasons,
+      ...provisionalReasons,
+      ...criticalBlockers,
+    ]);
+    const approvalBlockers = Array.from(approvalBlockerSet);
+    const approvalBlocked = approvalBlockers.length > 0;
+
     return {
       staff,
       period,
@@ -1241,8 +1640,10 @@ export function calculatePeriodReport(params: {
       normalOtMinutes,
       phWithinMinutes,
       phAboveMinutes,
+      rlOpeningCount,
       rlEarnedCount: rlEarnedInPeriodCount,
       rlTakenCount: rlTakenInPeriodCount,
+      rlClosingCount,
       rlBalanceCount,
       latenessMinutes,
       status,
@@ -1250,6 +1651,8 @@ export function calculatePeriodReport(params: {
       provisionalReasons: Array.from(provisionalReasons),
       warnings: Array.from(warnings),
       missingConfigReasons: Array.from(missingConfigReasons),
+      approvalBlocked,
+      approvalBlockers,
       dailyBreakdown,
       monetaryEstimate,
     };
@@ -1263,6 +1666,7 @@ export function calculatePeriodReport(params: {
     holidayCount: holidaysInPeriod.length,
     rows,
     totalUlOccurrences,
+    balancingValidation,
   };
 }
 
@@ -1272,9 +1676,35 @@ export function buildApprovedSnapshotSummary(params: {
   rulesEffectiveFrom: string;
   approvedByEmail: string;
   approvedAt: string;
+  settings?: CalculationSettings;
+  approvalOverride?: ApprovalOverrideRecord | null;
 }): PeriodReportSnapshotSummary {
-  const { row, configVersion, rulesEffectiveFrom, approvedByEmail, approvedAt } =
-    params;
+  const {
+    row,
+    configVersion,
+    rulesEffectiveFrom,
+    approvedByEmail,
+    approvedAt,
+    settings,
+    approvalOverride,
+  } = params;
+
+  const dailyBreakdownSnapshot: CompactSnapshotDay[] = row.dailyBreakdown.map(
+    (d) => ({
+      d: d.dateIso,
+      c: d.code,
+      a: d.actualMinutes,
+      l: d.paidLeaveMinutes,
+      p: d.phOffCreditMinutes,
+      u: d.unpaidMinutes,
+      o: d.ordinaryMinutes,
+      n: d.normalOtMinutes,
+      w: d.phWithinMinutes,
+      x: d.phAboveMinutes,
+      ...(d.rlStatus ? { r: d.rlStatus } : {}),
+    })
+  );
+
   return {
     periodKey: row.period.periodKey,
     periodLabel: row.period.label,
@@ -1295,8 +1725,10 @@ export function buildApprovedSnapshotSummary(params: {
     normalOtMinutes: row.normalOtMinutes,
     phWithinMinutes: row.phWithinMinutes,
     phAboveMinutes: row.phAboveMinutes,
+    rlOpeningCount: row.rlOpeningCount,
     rlEarnedCount: row.rlEarnedCount,
     rlTakenCount: row.rlTakenCount,
+    rlClosingCount: row.rlClosingCount,
     rlBalanceCount: row.rlBalanceCount,
     latenessMinutes: row.latenessMinutes,
     status: row.status,
@@ -1304,28 +1736,188 @@ export function buildApprovedSnapshotSummary(params: {
     rulesEffectiveFrom,
     approvedAt,
     approvedByEmail,
+    ...(settings ? { settingsSnapshot: { ...settings } } : {}),
+    basicMonthlySalarySnapshot:
+      typeof row.staff.basicMonthlySalary === 'number'
+        ? row.staff.basicMonthlySalary
+        : null,
+    monetaryEstimateSnapshot: row.monetaryEstimate
+      ? { ...row.monetaryEstimate }
+      : null,
+    dailyBreakdownSnapshot,
+    ...(approvalOverride ? { approvalOverride: { ...approvalOverride } } : {}),
   };
+}
+
+/**
+ * Returns exact human-readable reasons why a live row has drifted from its frozen approval snapshot.
+ * Detects period changes, totals, RL balances, salary, multipliers/settings, monetary estimates,
+ * AND individual date/code changes even when period totals stay identical!
+ */
+export function getSnapshotDriftReasons(
+  snapshot: PeriodReportSnapshotSummary,
+  currentRow: StaffPeriodReportRow,
+  currentSettings?: CalculationSettings
+): string[] {
+  const reasons: string[] = [];
+
+  if (
+    snapshot.periodKey !== currentRow.period.periodKey ||
+    snapshot.startDate !== currentRow.period.startDate ||
+    snapshot.endDate !== currentRow.period.endDate ||
+    snapshot.periodLabel !== currentRow.period.label
+  ) {
+    reasons.push(
+      `Reporting period changed (${snapshot.startDate}..${snapshot.endDate} -> ${currentRow.period.startDate}..${currentRow.period.endDate}).`
+    );
+  }
+
+  const checkMin = (label: string, a: number | null, b: number | null) => {
+    if (a !== b) {
+      reasons.push(
+        `${label} changed (${formatHoursOrStatus(a)} -> ${formatHoursOrStatus(b)}).`
+      );
+    }
+  };
+
+  checkMin('Reference hours', snapshot.referenceMinutes, currentRow.referenceMinutes);
+  checkMin('Actual hours', snapshot.actualMinutes, currentRow.actualMinutes);
+  checkMin('Paid leave hours', snapshot.paidLeaveMinutes, currentRow.paidLeaveMinutes);
+  checkMin('PH off credit', snapshot.phOffCreditMinutes, currentRow.phOffCreditMinutes);
+  checkMin('Total paid hours', snapshot.totalPaidMinutes, currentRow.totalPaidMinutes);
+  checkMin('Variance', snapshot.varianceMinutes, currentRow.varianceMinutes);
+  checkMin('UL hours', snapshot.ulMinutes, currentRow.ulMinutes);
+  checkMin('Normal OT', snapshot.normalOtMinutes, currentRow.normalOtMinutes);
+  checkMin('PH x2 hours', snapshot.phWithinMinutes, currentRow.phWithinMinutes);
+  checkMin('PH x3 hours', snapshot.phAboveMinutes, currentRow.phAboveMinutes);
+
+  if (snapshot.ulOccurrences !== currentRow.ulOccurrences) {
+    reasons.push(
+      `UL occurrences changed (${snapshot.ulOccurrences} -> ${currentRow.ulOccurrences}).`
+    );
+  }
+  if (snapshot.latenessMinutes !== currentRow.latenessMinutes) {
+    reasons.push(
+      `Lateness changed (${snapshot.latenessMinutes}m -> ${currentRow.latenessMinutes}m).`
+    );
+  }
+
+  // RL balances
+  if (
+    (snapshot.rlOpeningCount !== undefined &&
+      snapshot.rlOpeningCount !== currentRow.rlOpeningCount) ||
+    snapshot.rlEarnedCount !== currentRow.rlEarnedCount ||
+    snapshot.rlTakenCount !== currentRow.rlTakenCount ||
+    (snapshot.rlClosingCount !== undefined &&
+      snapshot.rlClosingCount !== currentRow.rlClosingCount) ||
+    snapshot.rlBalanceCount !== currentRow.rlBalanceCount
+  ) {
+    reasons.push(
+      `RL balance changed (Open/Earn/Take/Close: ${snapshot.rlOpeningCount ?? '?'}/${snapshot.rlEarnedCount}/${snapshot.rlTakenCount}/${snapshot.rlClosingCount ?? snapshot.rlBalanceCount} -> ${currentRow.rlOpeningCount}/${currentRow.rlEarnedCount}/${currentRow.rlTakenCount}/${currentRow.rlClosingCount}).`
+    );
+  }
+
+  // Salary change
+  const currentSalary =
+    typeof currentRow.staff.basicMonthlySalary === 'number'
+      ? currentRow.staff.basicMonthlySalary
+      : null;
+  if (
+    snapshot.basicMonthlySalarySnapshot !== undefined &&
+    snapshot.basicMonthlySalarySnapshot !== currentSalary
+  ) {
+    reasons.push(
+      `Basic monthly salary changed (${snapshot.basicMonthlySalarySnapshot ?? 'unset'} -> ${currentSalary ?? 'unset'}).`
+    );
+  }
+
+  // Settings / multipliers drift
+  if (snapshot.settingsSnapshot && currentSettings) {
+    const s = snapshot.settingsSnapshot;
+    const c = currentSettings;
+    if (
+      s.normalOtMultiplier !== c.normalOtMultiplier ||
+      s.phMultiplierWithin !== c.phMultiplierWithin ||
+      s.phMultiplierAbove !== c.phMultiplierAbove ||
+      s.phWorkThresholdMinutes !== c.phWorkThresholdMinutes
+    ) {
+      reasons.push('OT/PH multipliers or PH threshold changed.');
+    }
+    if (
+      s.referenceHoursMethod !== c.referenceHoursMethod ||
+      s.leaveCreditSource !== c.leaveCreditSource ||
+      resolvePaidLeaveOtTreatment(s) !== resolvePaidLeaveOtTreatment(c) ||
+      resolveUnpaidLeaveOtTreatment(s) !== resolveUnpaidLeaveOtTreatment(c) ||
+      resolveOvernightPhPolicy(s) !== resolveOvernightPhPolicy(c) ||
+      s.defaultOutletRegion !== c.defaultOutletRegion ||
+      s.monetaryEstimatesEnabled !== c.monetaryEstimatesEnabled ||
+      s.hourlyRateDivisorDays !== c.hourlyRateDivisorDays ||
+      s.hourlyRateDivisorHours !== c.hourlyRateDivisorHours
+    ) {
+      reasons.push('Calculation settings changed since approval.');
+    }
+  }
+
+  // Monetary estimate drift
+  if (snapshot.monetaryEstimateSnapshot !== undefined) {
+    const prevPay = snapshot.monetaryEstimateSnapshot?.totalAdditionalPayment ?? null;
+    const currPay = currentRow.monetaryEstimate?.totalAdditionalPayment ?? null;
+    if (
+      prevPay === null && currPay !== null ||
+      prevPay !== null && currPay === null ||
+      (prevPay !== null && currPay !== null && Math.abs(prevPay - currPay) > 0.005)
+    ) {
+      reasons.push('Monetary estimate changed since approval.');
+    }
+  }
+
+  // Daily breakdown comparison (detects swapped dates/codes even when totals stay identical!)
+  if (snapshot.dailyBreakdownSnapshot) {
+    const snapDays = snapshot.dailyBreakdownSnapshot;
+    const currDays = currentRow.dailyBreakdown;
+    if (snapDays.length !== currDays.length) {
+      reasons.push(
+        `Daily breakdown length changed (${snapDays.length} -> ${currDays.length} days).`
+      );
+    } else {
+      const changedDates: string[] = [];
+      for (let i = 0; i < snapDays.length; i++) {
+        const sd = snapDays[i];
+        const cd = currDays[i];
+        if (
+          sd.d !== cd.dateIso ||
+          sd.c !== cd.code ||
+          sd.a !== cd.actualMinutes ||
+          sd.l !== cd.paidLeaveMinutes ||
+          sd.p !== cd.phOffCreditMinutes ||
+          sd.u !== cd.unpaidMinutes ||
+          sd.o !== cd.ordinaryMinutes ||
+          sd.n !== cd.normalOtMinutes ||
+          sd.w !== cd.phWithinMinutes ||
+          sd.x !== cd.phAboveMinutes ||
+          (sd.r ?? '') !== (cd.rlStatus ?? '')
+        ) {
+          changedDates.push(cd.dateIso);
+        }
+      }
+      if (changedDates.length > 0) {
+        const preview = changedDates.slice(0, 4).join(', ');
+        reasons.push(
+          `Daily entries changed on ${changedDates.length} date(s): ${preview}${changedDates.length > 4 ? '…' : ''}.`
+        );
+      }
+    }
+  }
+
+  return reasons;
 }
 
 export function hasSnapshotDrifted(
   snapshot: PeriodReportSnapshotSummary,
-  currentRow: StaffPeriodReportRow
+  currentRow: StaffPeriodReportRow,
+  currentSettings?: CalculationSettings
 ): boolean {
-  return (
-    snapshot.referenceMinutes !== currentRow.referenceMinutes ||
-    snapshot.actualMinutes !== currentRow.actualMinutes ||
-    snapshot.paidLeaveMinutes !== currentRow.paidLeaveMinutes ||
-    snapshot.phOffCreditMinutes !== currentRow.phOffCreditMinutes ||
-    snapshot.totalPaidMinutes !== currentRow.totalPaidMinutes ||
-    snapshot.ulOccurrences !== currentRow.ulOccurrences ||
-    snapshot.ulMinutes !== currentRow.ulMinutes ||
-    snapshot.normalOtMinutes !== currentRow.normalOtMinutes ||
-    snapshot.phWithinMinutes !== currentRow.phWithinMinutes ||
-    snapshot.phAboveMinutes !== currentRow.phAboveMinutes ||
-    snapshot.rlEarnedCount !== currentRow.rlEarnedCount ||
-    snapshot.rlTakenCount !== currentRow.rlTakenCount ||
-    snapshot.latenessMinutes !== currentRow.latenessMinutes
-  );
+  return getSnapshotDriftReasons(snapshot, currentRow, currentSettings).length > 0;
 }
 
 /**
@@ -1360,11 +1952,14 @@ export function exportReportCsv(result: PeriodCalculationResult): string {
     'Normal OT Hours',
     'PH x2 Hours',
     'PH x3 Hours',
+    'RL Opening',
     'RL Earned',
     'RL Taken',
-    'RL Balance',
+    'RL Closing',
     'Manual Lateness (mins)',
     'Status',
+    'Approval Blocked',
+    'Approval Blockers',
     ...(anyMonetary
       ? [
           'Hourly Rate (Basic/26/8)',
@@ -1408,11 +2003,14 @@ export function exportReportCsv(result: PeriodCalculationResult): string {
       fmt(r.normalOtMinutes),
       fmt(r.phWithinMinutes),
       fmt(r.phAboveMinutes),
+      String(r.rlOpeningCount),
       String(r.rlEarnedCount),
       String(r.rlTakenCount),
-      String(r.rlBalanceCount),
+      String(r.rlClosingCount),
       String(r.latenessMinutes),
       r.status,
+      r.approvalBlocked ? 'Yes' : 'No',
+      r.approvalBlockers.join(' | '),
     ];
 
     if (anyMonetary) {

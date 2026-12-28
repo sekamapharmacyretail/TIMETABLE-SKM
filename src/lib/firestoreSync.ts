@@ -16,6 +16,7 @@ import {
   BalancingPeriodException,
   CalculationSettings,
   DateScheduleOverride,
+  PeriodApprovalRecord,
   PublicHoliday,
   ReplacementLeaveLink,
   ShiftCode,
@@ -32,6 +33,7 @@ import {
   OperationType,
 } from './firebase';
 import {
+  resolveCalculationSettingsMerge,
   resolveShiftBatchUpdate,
   resolveShiftCellUpdate,
   ShiftCellPatch,
@@ -227,13 +229,37 @@ function markApprovedRowsNeedsReview(
 
   for (const staffId of affectedStaffIds) {
     const existing = nextMetaMap[staffId];
-    if (existing && existing.approval === 'Approved') {
-      nextMetaMap[staffId] = {
-        ...existing,
-        approval: 'Needs Review',
-        needsReviewReason: reason,
-        // Preserve frozen approvedSnapshot untouched!
+    if (!existing) continue;
+
+    let changed = false;
+    const nextMeta: StaffMonthMeta = { ...existing };
+
+    if (existing.approval === 'Approved') {
+      nextMeta.approval = 'Needs Review';
+      nextMeta.needsReviewReason = reason;
+      changed = true;
+    }
+
+    if (existing.periodApprovals) {
+      const nextPeriodApprovals: Record<string, PeriodApprovalRecord> = {
+        ...existing.periodApprovals,
       };
+      for (const [pKey, rec] of Object.entries(existing.periodApprovals)) {
+        if (rec && rec.approval === 'Approved') {
+          nextPeriodApprovals[pKey] = {
+            ...rec,
+            approval: 'Needs Review',
+            needsReviewReason: reason,
+            // Frozen approvedSnapshot preserved untouched!
+          };
+          changed = true;
+        }
+      }
+      nextMeta.periodApprovals = nextPeriodApprovals;
+    }
+
+    if (changed) {
+      nextMetaMap[staffId] = nextMeta;
       flaggedCount += 1;
     }
   }
@@ -533,6 +559,12 @@ export async function saveStaffMetaPatchTransaction(params: {
           ...(patch.needsReviewReason !== undefined
             ? { needsReviewReason: patch.needsReviewReason }
             : {}),
+          ...(patch.approvalOverride !== undefined
+            ? { approvalOverride: patch.approvalOverride }
+            : {}),
+          ...(patch.periodApprovals !== undefined
+            ? { periodApprovals: patch.periodApprovals }
+            : {}),
         };
         tx.set(monthRef, {
           monthKey,
@@ -583,6 +615,16 @@ export async function saveStaffMetaPatchTransaction(params: {
       }
       if (patch.needsReviewReason !== undefined) {
         nextRowMeta.needsReviewReason = patch.needsReviewReason;
+      }
+      if (patch.approvalOverride !== undefined) {
+        nextRowMeta.approvalOverride = patch.approvalOverride;
+      }
+      if (patch.periodApprovals !== undefined) {
+        // Merge periodApprovals by exact periodKey so custom periods NEVER overwrite other periods' approvals!
+        nextRowMeta.periodApprovals = {
+          ...(existingRowMeta.periodApprovals ?? {}),
+          ...patch.periodApprovals,
+        };
       }
 
       const nextMetaMap = {
@@ -636,7 +678,15 @@ export async function flagMonthApprovedReportsNeedsReview(params: {
         StaffMonthMeta
       >;
       const approvedIds = Object.entries(serverMetaMap)
-        .filter(([, meta]) => meta?.approval === 'Approved')
+        .filter(([, meta]) => {
+          if (meta?.approval === 'Approved') return true;
+          if (meta?.periodApprovals) {
+            return Object.values(meta.periodApprovals).some(
+              (rec) => rec?.approval === 'Approved'
+            );
+          }
+          return false;
+        })
         .map(([id]) => id);
 
       if (approvedIds.length === 0) return 0;
@@ -882,11 +932,18 @@ export interface WorkspaceConfigPatch {
 
 export async function saveWorkspaceConfigTransaction(params: {
   patch: WorkspaceConfigPatch;
+  localExpectedCalculationSettings?: CalculationSettings;
   expectedVersion: number;
   user: User;
   forceOverwrite?: boolean;
 }): Promise<number> {
-  const { patch, expectedVersion, user, forceOverwrite = false } = params;
+  const {
+    patch,
+    localExpectedCalculationSettings,
+    expectedVersion,
+    user,
+    forceOverwrite = false,
+  } = params;
   const email = user.email?.trim().toLowerCase() ?? '';
   const displayName = user.displayName || email;
   const configRef = doc(db, 'workspace', 'config');
@@ -922,19 +979,56 @@ export async function saveWorkspaceConfigTransaction(params: {
       const serverVersion = Number(data.version ?? 1);
       const updatedByEmail = String(data.updatedByEmail ?? 'another PC');
 
+      let resolvedCalculationSettings = patch.calculationSettings;
+
+      const patchKeys = Object.keys(patch).filter(
+        (k) => (patch as Record<string, unknown>)[k] !== undefined
+      );
+      const isSettingsOnlyUpdate =
+        patch.calculationSettings !== undefined &&
+        patchKeys.every(
+          (k) => k === 'calculationSettings' || k === 'calculationRuleHistory'
+        );
+
       if (
         !forceOverwrite &&
         expectedVersion > 0 &&
         serverVersion !== expectedVersion
       ) {
-        throw new TransactionConflictError({
-          message:
-            'Another PC updated Staff, Shift Codes, Holidays, or Calculation Rules since you opened this view.',
-          yourValue: 'Your pending configuration update',
-          serverValue: `Updated workspace config (v${serverVersion})`,
-          serverVersion,
-          updatedByEmail,
-        });
+        if (isSettingsOnlyUpdate && localExpectedCalculationSettings && patch.calculationSettings) {
+          const mergeRes = resolveCalculationSettingsMerge({
+            serverSettings: (data.calculationSettings ??
+              DEFAULT_CALCULATION_SETTINGS) as unknown as Record<string, unknown>,
+            localExpectedSettings:
+              localExpectedCalculationSettings as unknown as Record<string, unknown>,
+            localNextSettings:
+              patch.calculationSettings as unknown as Record<string, unknown>,
+            serverVersion,
+            expectedVersion,
+            updatedByEmail,
+            forceOverwrite,
+          });
+          if (mergeRes.status === 'conflict') {
+            throw new TransactionConflictError({
+              message: `Another PC modified the same calculation rule field(s): ${mergeRes.conflictingFields.join(', ')}.`,
+              yourValue: mergeRes.yourValue,
+              serverValue: mergeRes.serverValue,
+              serverVersion: mergeRes.serverVersion,
+              updatedByEmail: mergeRes.updatedByEmail,
+            });
+          }
+          resolvedCalculationSettings =
+            mergeRes.mergedSettings as unknown as CalculationSettings;
+        } else {
+          throw new TransactionConflictError({
+            message:
+              'Another PC updated Staff, Shift Codes, Holidays, or Calculation Rules since you opened this view.',
+            yourValue: 'Your pending configuration update',
+            serverValue: `Updated workspace config (v${serverVersion})`,
+            serverVersion,
+            updatedByEmail,
+          });
+        }
       }
 
       const nextVersion = serverVersion + 1;
@@ -949,8 +1043,8 @@ export async function saveWorkspaceConfigTransaction(params: {
         updatedByName: displayName,
       };
 
-      if (patch.calculationSettings !== undefined) {
-        updatePayload.calculationSettings = patch.calculationSettings;
+      if (resolvedCalculationSettings !== undefined) {
+        updatePayload.calculationSettings = resolvedCalculationSettings;
       }
       if (patch.calculationRuleHistory !== undefined) {
         updatePayload.calculationRuleHistory = patch.calculationRuleHistory;

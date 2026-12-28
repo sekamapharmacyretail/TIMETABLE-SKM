@@ -835,23 +835,71 @@ export function TimetableView({
     return reportRowByStaffId[inspectedStaff.id] ?? null;
   }, [inspectedStaff, reportRowByStaffId]);
 
+  const getPeriodApprovalEntry = (staffId: string) => {
+    const meta = staffMonthMeta[staffId];
+    const keyed = meta?.periodApprovals?.[period.periodKey];
+    if (keyed) return keyed;
+    if (period.mode === 'calendar_month' && meta) {
+      return {
+        approval: meta.approval,
+        approvedSnapshot: meta.approvedSnapshot,
+        needsReviewReason: meta.needsReviewReason,
+        approvalOverride: meta.approvalOverride,
+      };
+    }
+    return {
+      approval: 'Pending' as ApprovalState,
+      approvedSnapshot: null,
+      needsReviewReason: '',
+      approvalOverride: null,
+    };
+  };
+
   const handleApprovalChange = (staffId: string, next: ApprovalState) => {
     const row = reportRowByStaffId[staffId];
     if (next === 'Approved' && row) {
+      if (row.approvalBlocked) {
+        showClipboardFeedback(
+          `Approval blocked for ${row.staff.nickName}: ${row.approvalBlockers[0]} (Open Reports tab to resolve or record an audited override.)`,
+          'warning'
+        );
+        return;
+      }
       const snap = buildApprovedSnapshotSummary({
         row,
         configVersion,
         rulesEffectiveFrom: calculationSettings.effectiveFrom,
         approvedByEmail: currentUserEmail,
         approvedAt: new Date().toISOString(),
+        settings: calculationSettings,
       });
       onUpdateStaffMetaPatch(staffId, {
-        approval: 'Approved',
-        approvedSnapshot: snap,
-        needsReviewReason: '',
+        ...(period.mode === 'calendar_month'
+          ? {
+              approval: 'Approved' as ApprovalState,
+              approvedSnapshot: snap,
+              needsReviewReason: '',
+            }
+          : {}),
+        periodApprovals: {
+          [period.periodKey]: {
+            approval: 'Approved',
+            approvedSnapshot: snap,
+            needsReviewReason: '',
+          },
+        },
       });
     } else {
-      onUpdateStaffMetaPatch(staffId, { approval: next });
+      const existingEntry = getPeriodApprovalEntry(staffId);
+      onUpdateStaffMetaPatch(staffId, {
+        ...(period.mode === 'calendar_month' ? { approval: next } : {}),
+        periodApprovals: {
+          [period.periodKey]: {
+            ...existingEntry,
+            approval: next,
+          },
+        },
+      });
     }
   };
 
@@ -1336,10 +1384,15 @@ export function TimetableView({
                     remarks: '',
                   };
                   const calcRow = reportRowByStaffId[member.id];
+                  const periodApproval = getPeriodApprovalEntry(member.id);
                   const drifted =
-                    meta.approvedSnapshot &&
+                    periodApproval.approvedSnapshot &&
                     calcRow &&
-                    hasSnapshotDrifted(meta.approvedSnapshot, calcRow);
+                    hasSnapshotDrifted(
+                      periodApproval.approvedSnapshot,
+                      calcRow,
+                      calculationSettings
+                    );
                   const assignedCount =
                     staffShiftCounts[member.id]?.totalAssigned ?? 0;
 
@@ -1517,7 +1570,7 @@ export function TimetableView({
                       <td className="border-r border-slate-200 px-2 py-1.5">
                         {isManager ? (
                           <select
-                            value={meta.approval}
+                            value={periodApproval.approval}
                             onChange={(e) =>
                               handleApprovalChange(
                                 member.id,
@@ -1526,28 +1579,30 @@ export function TimetableView({
                             }
                             aria-label={`Approval status for ${member.nickName}`}
                             className={`w-full rounded-md border px-2 py-1 text-xs font-medium focus:outline-none focus:border-teal-600 ${
-                              meta.approval === 'Approved'
+                              periodApproval.approval === 'Approved'
                                 ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                                : meta.approval === 'Needs Review'
+                                : periodApproval.approval === 'Needs Review'
                                 ? 'border-amber-200 bg-amber-50 text-amber-800'
                                 : 'border-slate-200 bg-white text-slate-700'
                             }`}
                           >
                             <option value="Pending">Pending</option>
-                            <option value="Approved">Approved</option>
+                            <option value="Approved">
+                              {calcRow?.approvalBlocked ? 'Approved (Blocked)' : 'Approved'}
+                            </option>
                             <option value="Needs Review">Needs Review</option>
                           </select>
                         ) : (
                           <span
                             className={`text-xs font-medium ${
-                              meta.approval === 'Approved'
+                              periodApproval.approval === 'Approved'
                                 ? 'text-emerald-700'
-                                : meta.approval === 'Needs Review'
+                                : periodApproval.approval === 'Needs Review'
                                 ? 'text-amber-700'
                                 : 'text-slate-600'
                             }`}
                           >
-                            {meta.approval}
+                            {periodApproval.approval}
                           </span>
                         )}
                         {drifted && (
@@ -1555,13 +1610,13 @@ export function TimetableView({
                             Changed since approval
                           </div>
                         )}
-                        {meta.needsReviewReason &&
-                          meta.approval === 'Needs Review' && (
+                        {periodApproval.needsReviewReason &&
+                          periodApproval.approval === 'Needs Review' && (
                             <div
                               className="text-[10px] text-amber-800 mt-0.5 truncate max-w-[125px]"
-                              title={meta.needsReviewReason}
+                              title={periodApproval.needsReviewReason}
                             >
-                              {meta.needsReviewReason}
+                              {periodApproval.needsReviewReason}
                             </div>
                           )}
                       </td>
@@ -1902,8 +1957,8 @@ export function TimetableView({
                       tone: 'default' as const,
                     },
                     {
-                      label: 'RL (Earned / Taken / Bal)',
-                      value: `${inspectedRow.rlEarnedCount} / ${inspectedRow.rlTakenCount} / ${inspectedRow.rlBalanceCount}`,
+                      label: 'RL (Open / Earn / Take / Close)',
+                      value: `${inspectedRow.rlOpeningCount} / ${inspectedRow.rlEarnedCount} / ${inspectedRow.rlTakenCount} / ${inspectedRow.rlClosingCount}`,
                       missing: false,
                       tone: 'default' as const,
                     },
@@ -2079,7 +2134,8 @@ export function TimetableView({
       {breakdownOpen && inspectedRow && (
         <StaffBreakdownModal
           row={inspectedRow}
-          approvedSnapshot={staffMonthMeta[inspectedRow.staff.id]?.approvedSnapshot}
+          approvedSnapshot={getPeriodApprovalEntry(inspectedRow.staff.id).approvedSnapshot}
+          currentSettings={calculationSettings}
           onClose={() => setBreakdownOpen(false)}
         />
       )}

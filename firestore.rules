@@ -145,6 +145,9 @@ service cloud.firestore {
           'phMultiplierWithin',
           'phMultiplierAbove',
           'leaveOtTreatment',
+          'paidLeaveOtTreatment',
+          'unpaidLeaveOtTreatment',
+          'overnightPhPolicy',
           'monetaryEstimatesEnabled',
           'hourlyRateDivisorDays',
           'hourlyRateDivisorHours',
@@ -161,6 +164,9 @@ service cloud.firestore {
         settings.phMultiplierWithin is number && settings.phMultiplierWithin >= 0 && settings.phMultiplierWithin <= 10 &&
         settings.phMultiplierAbove is number && settings.phMultiplierAbove >= 0 && settings.phMultiplierAbove <= 10 &&
         settings.leaveOtTreatment in ['reduces_requirement', 'full_target_worked_only'] &&
+        (!('paidLeaveOtTreatment' in settings) || settings.paidLeaveOtTreatment in ['reduces_requirement', 'full_target_worked_only']) &&
+        (!('unpaidLeaveOtTreatment' in settings) || settings.unpaidLeaveOtTreatment in ['full_target_worked_only', 'reduces_requirement']) &&
+        (!('overnightPhPolicy' in settings) || settings.overnightPhPolicy in ['start_date_basis', 'split_by_actual_date']) &&
         settings.monetaryEstimatesEnabled is bool &&
         settings.hourlyRateDivisorDays is number && settings.hourlyRateDivisorDays > 0 && settings.hourlyRateDivisorDays <= 366 &&
         settings.hourlyRateDivisorHours is number && settings.hourlyRateDivisorHours > 0 && settings.hourlyRateDivisorHours <= 24 &&
