@@ -307,7 +307,7 @@ export type ActiveTab =
   | 'reports'
   | 'staff'
   | 'holidays'
-  | 'access';
+  | 'backup';
 
 export type UserRole = 'manager' | 'staff';
 

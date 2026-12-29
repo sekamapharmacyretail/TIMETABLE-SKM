@@ -1,53 +1,34 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { signInWithPopup, signOut, onAuthStateChanged, User } from 'firebase/auth';
-import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import {
   CalendarRange,
   FileSpreadsheet,
   KeyRound,
-  LogIn,
-  LogOut,
   Menu,
-  RefreshCw,
-  Shield,
-  ShieldAlert,
   Tag,
   Users,
+  Wifi,
   X,
 } from 'lucide-react';
 import {
-  auth,
-  db,
-  FIREBASE_PROJECT_ID,
-  FIRESTORE_DATABASE_ID,
-  googleProvider,
-  handleFirestoreError,
-  OperationType,
-  testConnection,
-} from './lib/firebase';
-import {
-  bootstrapManagerWorkspaceIfNeeded,
-  flagMonthApprovedReportsNeedsReview,
-  migrateLegacyMonthMetaIfNeeded,
-  removeAuthorizedUser,
-  resolveUserRole,
-  saveMonthRemarksTransaction,
-  saveShiftBatchTransaction,
-  saveShiftCellTransaction,
-  saveStaffMetaPatchTransaction,
-  saveWorkspaceConfigTransaction,
-  stripPrivateFieldsFromStaff,
+  fetchMonthDoc,
+  fetchWorkspaceConfig,
+  flagMonthNeedsReview,
+  getSavedDeviceLabel,
+  saveMonthRemarks,
+  saveShiftBatch,
+  saveShiftCell,
+  saveStaffMetaPatch,
+  saveWorkspaceConfig,
+  setSavedDeviceLabel,
   TransactionConflictError,
-  upsertAuthorizedUser,
-  WorkspaceConfigPatch,
-} from './lib/firestoreSync';
+  type WorkspaceConfigPatch,
+} from './lib/localSync';
 import {
   createInitialAppState,
   DEFAULT_CALCULATION_SETTINGS,
 } from './data/sampleData';
-import {
+import type {
   ActiveTab,
-  AuthorizedUserEntry,
   BalancingPeriodException,
   CalculationSettings,
   ConflictDetail,
@@ -60,7 +41,6 @@ import {
   ShiftCodeConfig,
   StaffMember,
   StaffMonthMeta,
-  UserRole,
   WorkspaceConfigData,
 } from './types/timetable';
 import {
@@ -75,7 +55,7 @@ import { ShiftCodesView } from './components/ShiftCodesView';
 import { ReportsView } from './components/ReportsView';
 import { StaffView } from './components/StaffView';
 import { HolidaysView } from './components/HolidaysView';
-import { AccessControlView } from './components/AccessControlView';
+import { LocalBackupView } from './components/LocalBackupView';
 import { ConflictModal } from './components/ConflictModal';
 
 const FALLBACK_SAMPLE = createInitialAppState();
@@ -92,49 +72,10 @@ function makeEmptyMonthDoc(monthKey: string): MonthDocData {
   };
 }
 
-function parseWorkspaceConfigDoc(d: Record<string, unknown>): WorkspaceConfigData {
-  return {
-    staff: (d.staff ?? []) as StaffMember[],
-    shiftConfigs: (d.shiftConfigs ?? []) as ShiftCodeConfig[],
-    holidays: (d.holidays ?? []) as PublicHoliday[],
-    calculationSettings: (d.calculationSettings ??
-      DEFAULT_CALCULATION_SETTINGS) as CalculationSettings,
-    calculationRuleHistory: (d.calculationRuleHistory ??
-      []) as CalculationSettings[],
-    balancingPeriods: (d.balancingPeriods ?? []) as BalancingPeriodException[],
-    replacementLeaveLinks: (d.replacementLeaveLinks ??
-      []) as ReplacementLeaveLink[],
-    dateScheduleOverrides: (d.dateScheduleOverrides ??
-      []) as DateScheduleOverride[],
-    version: Number(d.version ?? 1),
-    updatedByEmail: String(d.updatedByEmail ?? ''),
-    updatedByName: String(d.updatedByName ?? ''),
-  };
-}
-
-function parseMonthDoc(
-  monthKey: string,
-  d: Record<string, unknown>
-): MonthDocData {
-  return {
-    monthKey: String(d.monthKey ?? monthKey),
-    schedules: (d.schedules ?? {}) as MonthDocData['schedules'],
-    staffMonthMeta: (d.staffMonthMeta ?? {}) as MonthDocData['staffMonthMeta'],
-    monthRemarks: String(d.monthRemarks ?? ''),
-    version: Number(d.version ?? 1),
-    updatedByEmail: String(d.updatedByEmail ?? ''),
-    updatedByName: String(d.updatedByName ?? ''),
-  };
-}
-
 export default function App() {
-  const [authReady, setAuthReady] = useState(false);
-  const [user, setUser] = useState<User | null>(null);
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [authCheckingRole, setAuthCheckingRole] = useState(false);
-  const [serverRole, setServerRole] = useState<UserRole | null>(null);
-  const [previewAsStaff, setPreviewAsStaff] = useState(false);
-
+  const [deviceLabel, setDeviceLabel] = useState<string>(() =>
+    getSavedDeviceLabel()
+  );
   const [selectedMonth, setSelectedMonth] = useState<string>('2026-11');
   const [period, setPeriod] = useState<ReportingPeriod>(() =>
     makeCalendarMonthPeriod('2026-11')
@@ -142,7 +83,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('timetable');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // Shared Firestore state
+  // Local SQLite workspace state
   const [configData, setConfigData] = useState<WorkspaceConfigData>({
     staff: FALLBACK_SAMPLE.staff,
     shiftConfigs: FALLBACK_SAMPLE.shiftConfigs,
@@ -159,45 +100,29 @@ export default function App() {
   const [monthDocsMap, setMonthDocsMap] = useState<
     Record<string, MonthDocData>
   >({});
-  const [authorizedUsers, setAuthorizedUsers] = useState<AuthorizedUserEntry[]>(
-    []
-  );
-  // Manager-only separated sensitive documents (never subscribed to by staff accounts)
-  const [privatePayroll, setPrivatePayroll] = useState<{
-    staffSalaries: Record<string, number | null>;
-    balancingPeriods: BalancingPeriodException[];
-    dateScheduleOverrides: DateScheduleOverride[];
-    version: number;
-  }>({
-    staffSalaries: {},
-    balancingPeriods: [],
-    dateScheduleOverrides: [],
-    version: 0,
-  });
-  const [privateMonthMetaMap, setPrivateMonthMetaMap] = useState<
-    Record<
-      string,
-      {
-        staffMonthMeta: Record<string, StaffMonthMeta>;
-        monthRemarks: string;
-        version: number;
-      }
-    >
-  >({});
 
-  // Sync month docs needed for the active period, Sun–Sat boundary weeks, and prior RL takenDate reconciliation
+  // Load months needed for the active period, Sun–Sat boundary weeks, and prior RL takenDate reconciliation
   const neededMonthKeys = useMemo(() => {
     const keys = new Set(
       getMonthKeysForRange(period.startDate, period.endDate, true)
     );
     keys.add(selectedMonth);
     for (const link of configData.replacementLeaveLinks ?? []) {
-      if (link.takenDate && link.takenDate <= period.endDate && /^\d{4}-\d{2}-\d{2}$/.test(link.takenDate)) {
+      if (
+        link.takenDate &&
+        link.takenDate <= period.endDate &&
+        /^\d{4}-\d{2}-\d{2}$/.test(link.takenDate)
+      ) {
         keys.add(link.takenDate.slice(0, 7));
       }
     }
-    return Array.from(keys).sort().slice(-12); // Cap live listeners safely
-  }, [period.startDate, period.endDate, selectedMonth, configData.replacementLeaveLinks]);
+    return Array.from(keys).sort().slice(-12);
+  }, [
+    period.startDate,
+    period.endDate,
+    selectedMonth,
+    configData.replacementLeaveLinks,
+  ]);
   const neededMonthKeysKey = neededMonthKeys.join(',');
 
   const activeMetaMonthKey =
@@ -208,55 +133,6 @@ export default function App() {
       monthDocsMap[activeMetaMonthKey] ?? makeEmptyMonthDoc(activeMetaMonthKey),
     [monthDocsMap, activeMetaMonthKey]
   );
-
-  // Merged view for managers only; staff always get stripped roster-only state
-  const mergedConfigData = useMemo<WorkspaceConfigData>(() => {
-    if (serverRole !== 'manager') {
-      return {
-        ...configData,
-        staff: stripPrivateFieldsFromStaff(configData.staff),
-        balancingPeriods: [],
-        dateScheduleOverrides: [],
-      };
-    }
-    return {
-      ...configData,
-      staff: configData.staff.map((s) => {
-        const privSalary = privatePayroll.staffSalaries[s.id];
-        if (privSalary !== undefined) {
-          return { ...s, basicMonthlySalary: privSalary };
-        }
-        return s;
-      }),
-      balancingPeriods:
-        privatePayroll.balancingPeriods.length > 0
-          ? privatePayroll.balancingPeriods
-          : (configData.balancingPeriods ?? []),
-      dateScheduleOverrides:
-        privatePayroll.dateScheduleOverrides.length > 0
-          ? privatePayroll.dateScheduleOverrides
-          : (configData.dateScheduleOverrides ?? []),
-    };
-  }, [configData, privatePayroll, serverRole]);
-
-  const activePrivateMeta = useMemo(() => {
-    if (serverRole !== 'manager') {
-      return {
-        staffMonthMeta: {} as Record<string, StaffMonthMeta>,
-        monthRemarks: '',
-        version: 0,
-      };
-    }
-    const priv = privateMonthMetaMap[activeMetaMonthKey];
-    if (priv && (priv.version > 0 || Object.keys(priv.staffMonthMeta).length > 0 || priv.monthRemarks.length > 0)) {
-      return priv;
-    }
-    return {
-      staffMonthMeta: activeMonthData.staffMonthMeta,
-      monthRemarks: activeMonthData.monthRemarks,
-      version: priv?.version ?? 0,
-    };
-  }, [serverRole, privateMonthMetaMap, activeMetaMonthKey, activeMonthData]);
 
   const loadedMonthKeys = useMemo(
     () => Object.keys(monthDocsMap),
@@ -275,7 +151,7 @@ export default function App() {
   }, [monthDocsMap]);
 
   // Sync & conflict state
-  const [workspaceReady, setWorkspaceReady] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(true);
   const [syncPaused, setSyncPaused] = useState(false);
   const syncPausedRef = useRef(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
@@ -291,302 +167,125 @@ export default function App() {
     syncPausedRef.current = syncPaused;
   }, [syncPaused]);
 
-  // Startup Firestore connectivity check
-  useEffect(() => {
-    testConnection();
-  }, []);
-
-  // Verify signed-in user and resolve server role from Firestore
-  const evaluateUser = useCallback(async (firebaseUser: User | null) => {
-    setUser(firebaseUser);
-    setAuthError(null);
-    setPreviewAsStaff(false);
-
-    if (!firebaseUser) {
-      setServerRole(null);
-      setWorkspaceReady(false);
-      setAuthReady(true);
-      return;
-    }
-
-    setAuthCheckingRole(true);
-    try {
-      const res = await resolveUserRole(firebaseUser);
-      if (!res.approved || !res.role) {
-        setServerRole(null);
-        setWorkspaceReady(false);
-      } else {
-        if (res.role === 'manager') {
-          await bootstrapManagerWorkspaceIfNeeded(firebaseUser);
-        }
-        setServerRole(res.role);
-        setWorkspaceReady(true);
-      }
-    } catch (err) {
-      setFatalError(
-        err instanceof Error ? err : new Error('Failed to verify authorization.')
-      );
-    } finally {
-      setAuthCheckingRole(false);
-      setAuthReady(true);
-    }
-  }, []);
-
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
-      evaluateUser(firebaseUser);
-    });
-    return () => unsub();
-  }, [evaluateUser]);
-
-  // Efficient listener 1: workspace/config (single document)
-  useEffect(() => {
-    if (!user || !serverRole || !workspaceReady) return;
-
-    const unsub = onSnapshot(
-      doc(db, 'workspace', 'config'),
-      (snap) => {
-        if (syncPausedRef.current) return;
-        if (snap.exists()) {
-          setConfigData(
-            parseWorkspaceConfigDoc(snap.data() as Record<string, unknown>)
-          );
-        }
-      },
-      (error) => {
-        try {
-          handleFirestoreError(error, OperationType.GET, 'workspace/config');
-        } catch (err) {
-          setFatalError(err as Error);
-        }
-      }
-    );
-
-    return () => unsub();
-  }, [user, serverRole, workspaceReady]);
-
-  // Efficient listener 2: only the month docs overlapping the active period + boundary weeks (1-3 docs)
-  useEffect(() => {
-    if (!user || !serverRole || !workspaceReady) return;
-    const keys = neededMonthKeysKey ? neededMonthKeysKey.split(',') : [];
-    const unsubs = keys.map((monthKey) =>
-      onSnapshot(
-        doc(db, 'months', monthKey),
-        (snap) => {
-          if (syncPausedRef.current) return;
-          setMonthDocsMap((prev) => ({
-            ...prev,
-            [monthKey]: snap.exists()
-              ? parseMonthDoc(
-                  monthKey,
-                  snap.data() as Record<string, unknown>
-                )
-              : makeEmptyMonthDoc(monthKey),
-          }));
-        },
-        (error) => {
-          try {
-            handleFirestoreError(
-              error,
-              OperationType.GET,
-              `months/${monthKey}`
-            );
-          } catch (err) {
-            setFatalError(err as Error);
-          }
-        }
-      )
-    );
-
-    return () => {
-      unsubs.forEach((u) => u());
-    };
-  }, [user, serverRole, workspaceReady, neededMonthKeysKey]);
-
-  // Efficient listener 3 (Managers only): workspace/accessDirectory (single document)
-  useEffect(() => {
-    if (!user || serverRole !== 'manager' || !workspaceReady) return;
-
-    const unsub = onSnapshot(
-      doc(db, 'workspace', 'accessDirectory'),
-      (snap) => {
-        if (snap.exists()) {
-          const d = snap.data();
-          setAuthorizedUsers((d.users ?? []) as AuthorizedUserEntry[]);
-        }
-      },
-      (error) => {
-        try {
-          handleFirestoreError(
-            error,
-            OperationType.GET,
-            'workspace/accessDirectory'
-          );
-        } catch (err) {
-          setFatalError(err as Error);
-        }
-      }
-    );
-
-    return () => unsub();
-  }, [user, serverRole, workspaceReady]);
-
-  // Efficient listener 4 (Managers only): workspace/privatePayroll (salaries, balancing exceptions, schedule overrides)
-  useEffect(() => {
-    if (!user || serverRole !== 'manager' || !workspaceReady) return;
-
-    const unsub = onSnapshot(
-      doc(db, 'workspace', 'privatePayroll'),
-      (snap) => {
-        if (syncPausedRef.current) return;
-        if (snap.exists()) {
-          const d = snap.data();
-          setPrivatePayroll({
-            staffSalaries: (d.staffSalaries ?? {}) as Record<string, number | null>,
-            balancingPeriods: (d.balancingPeriods ?? []) as BalancingPeriodException[],
-            dateScheduleOverrides: (d.dateScheduleOverrides ?? []) as DateScheduleOverride[],
-            version: Number(d.version ?? 1),
-          });
-        }
-      },
-      (error) => {
-        try {
-          handleFirestoreError(
-            error,
-            OperationType.GET,
-            'workspace/privatePayroll'
-          );
-        } catch (err) {
-          setFatalError(err as Error);
-        }
-      }
-    );
-
-    return () => unsub();
-  }, [user, serverRole, workspaceReady]);
-
-  // Efficient listener 5 (Managers only): months/{monthKey}/private/meta (confidential remarks, lateness, overrides, snapshots, approvals)
-  useEffect(() => {
-    if (!user || serverRole !== 'manager' || !workspaceReady) return;
-    const keys = neededMonthKeysKey ? neededMonthKeysKey.split(',') : [];
-    const unsubs = keys.map((monthKey) =>
-      onSnapshot(
-        doc(db, 'months', monthKey, 'private', 'meta'),
-        (snap) => {
-          if (syncPausedRef.current) return;
-          if (snap.exists()) {
-            const d = snap.data();
-            setPrivateMonthMetaMap((prev) => ({
-              ...prev,
-              [monthKey]: {
-                staffMonthMeta: (d.staffMonthMeta ?? {}) as Record<string, StaffMonthMeta>,
-                monthRemarks: String(d.monthRemarks ?? ''),
-                version: Number(d.version ?? 1),
-              },
-            }));
-          } else {
-            setPrivateMonthMetaMap((prev) => ({
-              ...prev,
-              [monthKey]: { staffMonthMeta: {}, monthRemarks: '', version: 0 },
-            }));
-          }
-        },
-        (error) => {
-          try {
-            handleFirestoreError(
-              error,
-              OperationType.GET,
-              `months/${monthKey}/private/meta`
-            );
-          } catch (err) {
-            setFatalError(err as Error);
-          }
-        }
-      )
-    );
-
-    // One-time safe migration if any loaded shared month doc still holds legacy private meta
-    keys.forEach((monthKey) => {
-      const md = monthDocsMap[monthKey];
-      if (
-        md &&
-        (Object.keys(md.staffMonthMeta ?? {}).length > 0 ||
-          (md.monthRemarks ?? '').length > 0)
-      ) {
-        migrateLegacyMonthMetaIfNeeded(monthKey, user).catch(() => {});
-      }
-    });
-
-    return () => {
-      unsubs.forEach((u) => u());
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, serverRole, workspaceReady, neededMonthKeysKey]);
-
-  const refreshLatestFromServer = async () => {
-    setSyncPaused(false);
-    syncPausedRef.current = false;
-    try {
-      const [cfgSnap, ...mSnaps] = await Promise.all([
-        getDoc(doc(db, 'workspace', 'config')),
-        ...neededMonthKeys.map((mk) => getDoc(doc(db, 'months', mk))),
+  const loadConfigAndMonths = useCallback(
+    async (keys: string[]) => {
+      const [cfg, ...months] = await Promise.all([
+        fetchWorkspaceConfig(),
+        ...keys.map((mk) => fetchMonthDoc(mk)),
       ]);
-      if (cfgSnap.exists()) {
-        setConfigData(
-          parseWorkspaceConfigDoc(cfgSnap.data() as Record<string, unknown>)
-        );
-      }
+      setConfigData(cfg);
       setMonthDocsMap((prev) => {
         const next = { ...prev };
-        neededMonthKeys.forEach((mk, idx) => {
-          const snap = mSnaps[idx];
-          next[mk] = snap.exists()
-            ? parseMonthDoc(mk, snap.data() as Record<string, unknown>)
-            : makeEmptyMonthDoc(mk);
+        keys.forEach((mk, idx) => {
+          next[mk] = months[idx] ?? makeEmptyMonthDoc(mk);
         });
         return next;
       });
-      if (serverRole === 'manager') {
-        const [privPaySnap, ...privMetaSnaps] = await Promise.all([
-          getDoc(doc(db, 'workspace', 'privatePayroll')),
-          ...neededMonthKeys.map((mk) =>
-            getDoc(doc(db, 'months', mk, 'private', 'meta'))
-          ),
-        ]);
-        if (privPaySnap.exists()) {
-          const d = privPaySnap.data();
-          setPrivatePayroll({
-            staffSalaries: (d.staffSalaries ?? {}) as Record<string, number | null>,
-            balancingPeriods: (d.balancingPeriods ?? []) as BalancingPeriodException[],
-            dateScheduleOverrides: (d.dateScheduleOverrides ?? []) as DateScheduleOverride[],
-            version: Number(d.version ?? 1),
-          });
-        }
-        setPrivateMonthMetaMap((prev) => {
-          const next = { ...prev };
-          neededMonthKeys.forEach((mk, idx) => {
-            const snap = privMetaSnaps[idx];
-            if (snap.exists()) {
-              const d = snap.data();
-              next[mk] = {
-                staffMonthMeta: (d.staffMonthMeta ?? {}) as Record<string, StaffMonthMeta>,
-                monthRemarks: String(d.monthRemarks ?? ''),
-                version: Number(d.version ?? 1),
-              };
-            }
-          });
-          return next;
-        });
-      }
+    },
+    []
+  );
+
+  const refreshLatestFromServer = useCallback(async () => {
+    setSyncPaused(false);
+    syncPausedRef.current = false;
+    const keys = neededMonthKeysKey ? neededMonthKeysKey.split(',') : [];
+    try {
+      await loadConfigAndMonths(keys);
     } catch (err) {
-      setFatalError(err as Error);
+      setFatalError(
+        err instanceof Error ? err : new Error('Failed to reach local server.')
+      );
     }
+  }, [neededMonthKeysKey, loadConfigAndMonths]);
+
+  // Initial load & reload when visible month range changes
+  useEffect(() => {
+    let cancelled = false;
+    const keys = neededMonthKeysKey ? neededMonthKeysKey.split(',') : [];
+    loadConfigAndMonths(keys)
+      .catch((err) => {
+        if (!cancelled) {
+          setFatalError(
+            err instanceof Error
+              ? err
+              : new Error('Failed to connect to local SQLite server.')
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setInitialLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [neededMonthKeysKey, loadConfigAndMonths]);
+
+  // Real-time multi-PC sync over same Wi-Fi via Server-Sent Events (with reconnect refresh)
+  useEffect(() => {
+    const keysRef = neededMonthKeysKey ? neededMonthKeysKey.split(',') : [];
+    const es = new EventSource('/api/events');
+    let openedOnce = false;
+
+    es.onopen = () => {
+      if (openedOnce && !syncPausedRef.current) {
+        loadConfigAndMonths(keysRef).catch(() => {});
+      }
+      openedOnce = true;
+    };
+
+    es.addEventListener('config_updated', () => {
+      if (syncPausedRef.current) return;
+      fetchWorkspaceConfig()
+        .then((cfg) => setConfigData(cfg))
+        .catch(() => {});
+    });
+
+    es.addEventListener('month_updated', (ev) => {
+      if (syncPausedRef.current) return;
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as {
+          monthKey?: string;
+        };
+        if (payload.monthKey && keysRef.includes(payload.monthKey)) {
+          const mk = payload.monthKey;
+          fetchMonthDoc(mk)
+            .then((docData) => {
+              setMonthDocsMap((prev) => ({ ...prev, [mk]: docData }));
+            })
+            .catch(() => {});
+        }
+      } catch {
+        // ignore malformed event payload
+      }
+    });
+
+    es.addEventListener('full_refresh', () => {
+      if (syncPausedRef.current) return;
+      loadConfigAndMonths(keysRef).catch(() => {});
+    });
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && !syncPausedRef.current) {
+        loadConfigAndMonths(keysRef).catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      es.close();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [neededMonthKeysKey, loadConfigAndMonths]);
+
+  const handleChangeDeviceLabel = (next: string) => {
+    const cleaned = setSavedDeviceLabel(next);
+    setDeviceLabel(cleaned);
   };
 
   const handleToggleSyncPaused = async () => {
     if (syncPaused) {
       await refreshLatestFromServer();
-      setSyncNotice('Live sync resumed and refreshed from server.');
+      setSyncNotice('Live sync resumed and refreshed from local server.');
     } else {
       setSyncPaused(true);
       setSyncNotice(
@@ -595,31 +294,11 @@ export default function App() {
     }
   };
 
-  // Effective UI role: non-managers can NEVER switch to manager mode
-  const effectiveRole: UserRole =
-    serverRole === 'manager' && !previewAsStaff ? 'manager' : 'staff';
-
-  const handleSignIn = async () => {
-    setAuthError(null);
-    try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (err) {
-      setAuthError(
-        err instanceof Error ? err.message : 'Google sign-in failed.'
-      );
-    }
-  };
-
-  const handleSignOut = async () => {
-    await signOut(auth);
-  };
-
   const handleAssignShift = async (
     staffId: string,
     dateIso: string,
     newCode: ShiftCode | ''
   ) => {
-    if (!user || serverRole !== 'manager') return;
     const monthKey = getMonthKeyFromIso(dateIso);
     const targetDoc = monthDocsMap[monthKey] ?? makeEmptyMonthDoc(monthKey);
     const localExpectedValue = readScheduleCell(
@@ -631,15 +310,18 @@ export default function App() {
     setSyncNotice(null);
 
     try {
-      const result = await saveShiftCellTransaction({
+      const result = await saveShiftCell({
         monthKey,
         staffId,
         dayStr: dateIso,
         newCode,
         localExpectedValue,
         expectedVersion: targetDoc.version,
-        user,
+        updatedBy: deviceLabel,
       });
+
+      const refreshed = await fetchMonthDoc(monthKey);
+      setMonthDocsMap((prev) => ({ ...prev, [monthKey]: refreshed }));
 
       if (result.mergedFromOtherPc) {
         setSyncNotice(
@@ -654,9 +336,6 @@ export default function App() {
           `Saved ${label}. Approved report marked Needs Review while preserving its frozen snapshot.`
         );
       }
-      if (syncPaused) {
-        await refreshLatestFromServer();
-      }
     } catch (err) {
       if (err instanceof TransactionConflictError) {
         setConflict({
@@ -668,14 +347,14 @@ export default function App() {
           serverVersion: err.serverVersion,
           updatedByEmail: err.updatedByEmail,
           retryForce: async () => {
-            await saveShiftCellTransaction({
+            await saveShiftCell({
               monthKey,
               staffId,
               dayStr: dateIso,
               newCode,
               localExpectedValue,
               expectedVersion: err.serverVersion,
-              user,
+              updatedBy: deviceLabel,
               forceOverwrite: true,
             });
             await refreshLatestFromServer();
@@ -691,9 +370,8 @@ export default function App() {
     updates: { staffId: string; dateIso: string; newCode: ShiftCode | '' }[],
     label: string
   ) => {
-    if (!user || serverRole !== 'manager' || updates.length === 0) return;
+    if (updates.length === 0) return;
 
-    // Group updates by YYYY-MM so cross-month custom-period pastes run 1 transaction per month doc
     const byMonth = new Map<
       string,
       {
@@ -736,12 +414,14 @@ export default function App() {
     for (const [monthKey, patches] of byMonth.entries()) {
       const targetDoc = monthDocsMap[monthKey] ?? makeEmptyMonthDoc(monthKey);
       try {
-        const result = await saveShiftBatchTransaction({
+        const result = await saveShiftBatch({
           monthKey,
           patches,
           expectedVersion: targetDoc.version,
-          user,
+          updatedBy: deviceLabel,
         });
+        const refreshed = await fetchMonthDoc(monthKey);
+        setMonthDocsMap((prev) => ({ ...prev, [monthKey]: refreshed }));
         totalPatched += patches.length;
         totalFlagged += result.flaggedForReviewCount;
         if (result.mergedFromOtherPc) {
@@ -759,11 +439,11 @@ export default function App() {
             serverVersion: err.serverVersion,
             updatedByEmail: err.updatedByEmail,
             retryForce: async () => {
-              await saveShiftBatchTransaction({
+              await saveShiftBatch({
                 monthKey,
                 patches,
                 expectedVersion: err.serverVersion,
-                user,
+                updatedBy: deviceLabel,
                 forceOverwrite: true,
               });
               await refreshLatestFromServer();
@@ -786,36 +466,33 @@ export default function App() {
           : ''
       }.`
     );
-
-    if (syncPaused) {
-      await refreshLatestFromServer();
-    }
   };
 
   const handleUpdateStaffMetaPatch = async (
     staffId: string,
     patch: Partial<StaffMonthMeta>
   ) => {
-    if (!user || serverRole !== 'manager') return;
     const staffMember = configData.staff.find((s) => s.id === staffId);
     const label = `${staffMember?.nickName ?? staffId} (${activeMetaMonthKey})`;
     setSyncNotice(null);
 
     try {
-      const result = await saveStaffMetaPatchTransaction({
+      const result = await saveStaffMetaPatch({
         monthKey: activeMetaMonthKey,
         staffId,
         patch,
-        expectedVersion: activePrivateMeta.version,
-        user,
+        expectedVersion: activeMonthData.version,
+        updatedBy: deviceLabel,
       });
+      const refreshed = await fetchMonthDoc(activeMetaMonthKey);
+      setMonthDocsMap((prev) => ({
+        ...prev,
+        [activeMetaMonthKey]: refreshed,
+      }));
       if (result.mergedFromOtherPc) {
         setSyncNotice(
           `Saved ${label}. Merged with recent changes from ${result.mergedByEmail} (v${result.newVersion}).`
         );
-      }
-      if (syncPaused) {
-        await refreshLatestFromServer();
       }
     } catch (err) {
       if (err instanceof TransactionConflictError) {
@@ -828,12 +505,12 @@ export default function App() {
           serverVersion: err.serverVersion,
           updatedByEmail: err.updatedByEmail,
           retryForce: async () => {
-            await saveStaffMetaPatchTransaction({
+            await saveStaffMetaPatch({
               monthKey: activeMetaMonthKey,
               staffId,
               patch,
               expectedVersion: err.serverVersion,
-              user,
+              updatedBy: deviceLabel,
               forceOverwrite: true,
             });
             await refreshLatestFromServer();
@@ -846,25 +523,26 @@ export default function App() {
   };
 
   const handleUpdateMonthRemarks = async (newRemarks: string) => {
-    if (!user || serverRole !== 'manager') return;
-    const localExpectedRemarks = activePrivateMeta.monthRemarks;
+    const localExpectedRemarks = activeMonthData.monthRemarks;
     setSyncNotice(null);
 
     try {
-      const result = await saveMonthRemarksTransaction({
+      const result = await saveMonthRemarks({
         monthKey: activeMetaMonthKey,
         newRemarks,
         localExpectedRemarks,
-        expectedVersion: activePrivateMeta.version,
-        user,
+        expectedVersion: activeMonthData.version,
+        updatedBy: deviceLabel,
       });
+      const refreshed = await fetchMonthDoc(activeMetaMonthKey);
+      setMonthDocsMap((prev) => ({
+        ...prev,
+        [activeMetaMonthKey]: refreshed,
+      }));
       if (result.mergedFromOtherPc) {
         setSyncNotice(
           `Saved monthly remarks. Merged with recent edits from ${result.mergedByEmail} (v${result.newVersion}).`
         );
-      }
-      if (syncPaused) {
-        await refreshLatestFromServer();
       }
     } catch (err) {
       if (err instanceof TransactionConflictError) {
@@ -877,12 +555,12 @@ export default function App() {
           serverVersion: err.serverVersion,
           updatedByEmail: err.updatedByEmail,
           retryForce: async () => {
-            await saveMonthRemarksTransaction({
+            await saveMonthRemarks({
               monthKey: activeMetaMonthKey,
               newRemarks,
               localExpectedRemarks,
               expectedVersion: err.serverVersion,
-              user,
+              updatedBy: deviceLabel,
               forceOverwrite: true,
             });
             await refreshLatestFromServer();
@@ -895,12 +573,10 @@ export default function App() {
   };
 
   const flagLoadedApprovedMonths = async (reason: string) => {
-    if (!user) return;
     let totalFlagged = 0;
     for (const mk of neededMonthKeys) {
-      const pm = privateMonthMetaMap[mk];
       const md = monthDocsMap[mk];
-      const metaMap = pm?.staffMonthMeta ?? md?.staffMonthMeta ?? {};
+      const metaMap = md?.staffMonthMeta ?? {};
       const hasApproved = Object.values(metaMap).some((m) => {
         if (m?.approval === 'Approved') return true;
         if (m?.periodApprovals) {
@@ -911,11 +587,16 @@ export default function App() {
         return false;
       });
       if (!hasApproved) continue;
-      totalFlagged += await flagMonthApprovedReportsNeedsReview({
+      const count = await flagMonthNeedsReview({
         monthKey: mk,
         reason,
-        user,
+        updatedBy: deviceLabel,
       });
+      if (count > 0) {
+        totalFlagged += count;
+        const refreshed = await fetchMonthDoc(mk);
+        setMonthDocsMap((prev) => ({ ...prev, [mk]: refreshed }));
+      }
     }
     if (totalFlagged > 0) {
       setSyncNotice(
@@ -929,19 +610,19 @@ export default function App() {
     title: string,
     reviewReason?: string
   ) => {
-    if (!user || serverRole !== 'manager') return;
     const localExpectedCalculationSettings =
       patch.calculationSettings !== undefined
         ? configData.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS
         : undefined;
     setSyncNotice(null);
     try {
-      await saveWorkspaceConfigTransaction({
+      const nextCfg = await saveWorkspaceConfig({
         patch,
         localExpectedCalculationSettings,
         expectedVersion: configData.version,
-        user,
+        updatedBy: deviceLabel,
       });
+      setConfigData(nextCfg);
       if (reviewReason) {
         await flagLoadedApprovedMonths(reviewReason);
       }
@@ -956,13 +637,14 @@ export default function App() {
           serverVersion: err.serverVersion,
           updatedByEmail: err.updatedByEmail,
           retryForce: async () => {
-            await saveWorkspaceConfigTransaction({
+            const nextCfg = await saveWorkspaceConfig({
               patch,
               localExpectedCalculationSettings,
               expectedVersion: err.serverVersion,
-              user,
+              updatedBy: deviceLabel,
               forceOverwrite: true,
             });
+            setConfigData(nextCfg);
             if (reviewReason) {
               await flagLoadedApprovedMonths(reviewReason);
             }
@@ -1000,13 +682,13 @@ export default function App() {
   const handleAddStaff = (member: Omit<StaffMember, 'id'>) => {
     const newId = `staff-${Date.now()}`;
     saveConfigPatch(
-      { staff: [...mergedConfigData.staff, { ...member, id: newId }] },
+      { staff: [...configData.staff, { ...member, id: newId }] },
       'Staff List'
     );
   };
 
   const handleUpdateStaff = (id: string, patch: Partial<StaffMember>) => {
-    const nextStaff = mergedConfigData.staff.map((s) =>
+    const nextStaff = configData.staff.map((s) =>
       s.id === id ? { ...s, ...patch } : s
     );
     saveConfigPatch(
@@ -1085,104 +767,11 @@ export default function App() {
     );
   };
 
-  // --- Gate 1: Auth Loading ---
-  if (!authReady || authCheckingRole) {
+  if (initialLoading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 p-6">
         <div className="rounded-xl border border-slate-200 bg-white px-6 py-5 text-sm text-slate-700">
-          Verifying Sekama Pharmacy sign-in and permissions...
-        </div>
-      </div>
-    );
-  }
-
-  // --- Gate 2: Signed Out ---
-  if (!user) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 p-6">
-        <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 space-y-5">
-          <div>
-            <h1 className="text-lg font-bold text-slate-900">
-              Sekama Pharmacy — Staff Timetable
-            </h1>
-            <p className="mt-1.5 text-xs text-slate-600 leading-relaxed">
-              Sign in with an approved Google account to view or manage the monthly timetable across your pharmacy computers.
-            </p>
-          </div>
-
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-1 text-[11px] text-slate-600">
-            <div>
-              <strong className="text-slate-800">Firebase Project:</strong>{' '}
-              <span className="font-mono">{FIREBASE_PROJECT_ID}</span>
-            </div>
-            <div>
-              <strong className="text-slate-800">Dataset Mode:</strong>{' '}
-              Fictional sample staff & schedules only
-            </div>
-          </div>
-
-          {authError && (
-            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
-              {authError}
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={handleSignIn}
-            className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800"
-          >
-            <LogIn className="h-4 w-4" />
-            Sign in with Google
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  // --- Gate 3: Signed In, Not Approved on Server ---
-  if (!serverRole) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 p-6">
-        <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 space-y-4">
-          <div className="flex items-start gap-3">
-            <ShieldAlert className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
-            <div>
-              <h1 className="text-base font-semibold text-slate-900">
-                Access Pending Manager Approval
-              </h1>
-              <p className="mt-1 text-xs text-slate-600 leading-relaxed">
-                You are signed in as{' '}
-                <strong className="font-mono text-slate-900">
-                  {user.email}
-                </strong>
-                , which is not yet on the approved Sekama Pharmacy timetable access list in Firestore.
-              </p>
-              <p className="mt-2 text-xs text-slate-600">
-                Ask an approved manager to add your Google email in the{' '}
-                <strong>Access Control</strong> tab, then click Re-check Access.
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              Sign Out
-            </button>
-            <button
-              type="button"
-              onClick={() => evaluateUser(user)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-800"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Re-check Access
-            </button>
-          </div>
+          Loading Sekama Pharmacy Timetable from local SQLite database...
         </div>
       </div>
     );
@@ -1198,9 +787,7 @@ export default function App() {
     { id: 'reports', label: 'Monthly Reports', icon: FileSpreadsheet },
     { id: 'staff', label: 'Staff Management', icon: Users },
     { id: 'holidays', label: 'Public Holidays', icon: KeyRound },
-    ...(serverRole === 'manager'
-      ? [{ id: 'access' as const, label: 'Access Control', icon: Shield }]
-      : []),
+    { id: 'backup', label: 'Backup & Wi-Fi', icon: Wifi },
   ];
 
   const activeNavLabel =
@@ -1242,19 +829,11 @@ export default function App() {
           })}
         </nav>
 
-        <div className="border-t border-slate-200 p-4 space-y-1.5 text-[11px] text-slate-500">
+        <div className="border-t border-slate-200 p-4 space-y-1 text-[11px] text-slate-500">
           <div className="font-semibold text-slate-700 truncate">
-            {user.email}
+            {deviceLabel}
           </div>
-          <div>
-            Server role:{' '}
-            <strong className="text-slate-800">
-              {serverRole === 'manager' ? 'Manager (Edit)' : 'Staff (Read-Only)'}
-            </strong>
-          </div>
-          <div className="font-mono text-[10px] text-slate-400 truncate" title={FIRESTORE_DATABASE_ID}>
-            {FIREBASE_PROJECT_ID}
-          </div>
+          <div>Local SQLite · Same Wi-Fi</div>
         </div>
       </aside>
 
@@ -1332,52 +911,14 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            {serverRole === 'manager' ? (
-              <div
-                className="inline-flex items-center rounded-lg bg-slate-100 p-1"
-                role="group"
-                aria-label="Manager UI preview toggle"
-                title="Preview convenience only — server permissions are enforced by Firestore"
-              >
-                <button
-                  type="button"
-                  onClick={() => setPreviewAsStaff(false)}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
-                    !previewAsStaff
-                      ? 'bg-white text-slate-900 shadow-sm'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Manager
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPreviewAsStaff(true)}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
-                    previewAsStaff
-                      ? 'bg-white text-slate-900 shadow-sm'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Preview Staff
-                </button>
-              </div>
-            ) : (
-              <span className="text-xs font-medium text-slate-600 whitespace-nowrap px-2">
-                Staff (Read-Only)
-              </span>
-            )}
-
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Sign Out</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('backup')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+          >
+            <Wifi className="h-3.5 w-3.5 text-teal-700" />
+            <span className="hidden sm:inline">Backup &amp; Wi-Fi</span>
+          </button>
         </header>
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1600px] w-full mx-auto">
@@ -1387,36 +928,22 @@ export default function App() {
               onSelectMonth={setSelectedMonth}
               period={period}
               onChangePeriod={setPeriod}
-              staff={
-                effectiveRole === 'manager'
-                  ? mergedConfigData.staff
-                  : stripPrivateFieldsFromStaff(mergedConfigData.staff)
-              }
-              shiftConfigs={mergedConfigData.shiftConfigs}
+              staff={configData.staff}
+              shiftConfigs={configData.shiftConfigs}
               schedulesByStaffAndIso={schedulesByStaffAndIso}
               loadedMonthKeys={loadedMonthKeys}
-              staffMonthMeta={
-                effectiveRole === 'manager' ? activePrivateMeta.staffMonthMeta : {}
-              }
-              monthRemarks={
-                effectiveRole === 'manager' ? activePrivateMeta.monthRemarks : ''
-              }
-              holidays={mergedConfigData.holidays}
+              staffMonthMeta={activeMonthData.staffMonthMeta}
+              monthRemarks={activeMonthData.monthRemarks}
+              holidays={configData.holidays}
               calculationSettings={
-                mergedConfigData.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS
+                configData.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS
               }
-              balancingPeriods={
-                effectiveRole === 'manager' ? (mergedConfigData.balancingPeriods ?? []) : []
-              }
-              replacementLeaveLinks={mergedConfigData.replacementLeaveLinks ?? []}
-              dateScheduleOverrides={
-                effectiveRole === 'manager'
-                  ? (mergedConfigData.dateScheduleOverrides ?? [])
-                  : []
-              }
-              configVersion={mergedConfigData.version}
-              currentUserEmail={user.email ?? ''}
-              role={effectiveRole}
+              balancingPeriods={configData.balancingPeriods ?? []}
+              replacementLeaveLinks={configData.replacementLeaveLinks ?? []}
+              dateScheduleOverrides={configData.dateScheduleOverrides ?? []}
+              configVersion={configData.version}
+              currentUserEmail={deviceLabel}
+              role="manager"
               onAssignShift={handleAssignShift}
               onBatchAssignShifts={handleBatchAssignShifts}
               onUpdateStaffMetaPatch={handleUpdateStaffMetaPatch}
@@ -1432,8 +959,8 @@ export default function App() {
 
           {activeTab === 'codes' && (
             <ShiftCodesView
-              shiftConfigs={mergedConfigData.shiftConfigs}
-              role={effectiveRole}
+              shiftConfigs={configData.shiftConfigs}
+              role="manager"
               onUpdateShiftConfig={handleUpdateShiftConfig}
               onBulkUpdateShiftConfigs={handleBulkUpdateShiftConfigs}
             />
@@ -1445,33 +972,21 @@ export default function App() {
               onSelectMonth={setSelectedMonth}
               period={period}
               onChangePeriod={setPeriod}
-              staff={
-                effectiveRole === 'manager'
-                  ? mergedConfigData.staff
-                  : stripPrivateFieldsFromStaff(mergedConfigData.staff)
-              }
-              shiftConfigs={mergedConfigData.shiftConfigs}
+              staff={configData.staff}
+              shiftConfigs={configData.shiftConfigs}
               schedulesByStaffAndIso={schedulesByStaffAndIso}
               loadedMonthKeys={loadedMonthKeys}
-              staffMonthMeta={
-                effectiveRole === 'manager' ? activePrivateMeta.staffMonthMeta : {}
-              }
-              holidays={mergedConfigData.holidays}
+              staffMonthMeta={activeMonthData.staffMonthMeta}
+              holidays={configData.holidays}
               calculationSettings={
-                mergedConfigData.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS
+                configData.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS
               }
-              balancingPeriods={
-                effectiveRole === 'manager' ? (mergedConfigData.balancingPeriods ?? []) : []
-              }
-              replacementLeaveLinks={mergedConfigData.replacementLeaveLinks ?? []}
-              dateScheduleOverrides={
-                effectiveRole === 'manager'
-                  ? (mergedConfigData.dateScheduleOverrides ?? [])
-                  : []
-              }
-              configVersion={mergedConfigData.version}
-              currentUserEmail={user.email ?? ''}
-              role={effectiveRole}
+              balancingPeriods={configData.balancingPeriods ?? []}
+              replacementLeaveLinks={configData.replacementLeaveLinks ?? []}
+              dateScheduleOverrides={configData.dateScheduleOverrides ?? []}
+              configVersion={configData.version}
+              currentUserEmail={deviceLabel}
+              role="manager"
               onUpdateStaffMetaPatch={handleUpdateStaffMetaPatch}
               onSaveCalculationSettings={handleSaveCalculationSettings}
               onSaveBalancingPeriods={handleSaveBalancingPeriods}
@@ -1482,12 +997,8 @@ export default function App() {
 
           {activeTab === 'staff' && (
             <StaffView
-              staff={
-                effectiveRole === 'manager'
-                  ? mergedConfigData.staff
-                  : stripPrivateFieldsFromStaff(mergedConfigData.staff)
-              }
-              role={effectiveRole}
+              staff={configData.staff}
+              role="manager"
               onAddStaff={handleAddStaff}
               onUpdateStaff={handleUpdateStaff}
             />
@@ -1499,28 +1010,17 @@ export default function App() {
               calculationSettings={
                 configData.calculationSettings ?? DEFAULT_CALCULATION_SETTINGS
               }
-              role={effectiveRole}
+              role="manager"
               onAddHoliday={handleAddHoliday}
               onRemoveHoliday={handleRemoveHoliday}
             />
           )}
 
-          {activeTab === 'access' && serverRole === 'manager' && (
-            <AccessControlView
-              users={authorizedUsers}
-              currentUserEmail={user.email ?? ''}
-              onSaveUser={async (params) => {
-                await upsertAuthorizedUser({
-                  ...params,
-                  currentUser: user,
-                });
-              }}
-              onRemoveUser={async (emailKey) => {
-                await removeAuthorizedUser({
-                  emailKey,
-                  currentUser: user,
-                });
-              }}
+          {activeTab === 'backup' && (
+            <LocalBackupView
+              deviceLabel={deviceLabel}
+              onChangeDeviceLabel={handleChangeDeviceLabel}
+              onBackupRestored={refreshLatestFromServer}
             />
           )}
         </main>
