@@ -6,8 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
-data/
-logs/
+/data/
+/logs/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
