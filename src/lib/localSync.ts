@@ -52,12 +52,23 @@ export interface LocalServerInfo {
   lanUrls: string[];
   dbFile: string;
   dbPath: string;
+  logsDir?: string;
   backupsDir?: string;
   backupCount?: number;
   lastDailyBackup?: string | null;
   savedMonthCount: number;
   savedMonths: string[];
   connectedClients: number;
+}
+
+export interface ServerHealthStatus {
+  ok: boolean;
+  status: 'Running' | 'Stopped';
+  mode?: string;
+  pid?: number;
+  port?: number;
+  startedAt?: string;
+  uptimeSeconds?: number;
 }
 
 export interface ServerBackupFile {
@@ -106,6 +117,23 @@ async function parseJsonOrThrow<T>(res: Response): Promise<T> {
     );
   }
   return data as T;
+}
+
+export async function fetchServerHealth(): Promise<ServerHealthStatus> {
+  const res = await fetch('/api/health', { cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error(`Health check failed (${res.status})`);
+  }
+  const data = (await res.json()) as Partial<ServerHealthStatus>;
+  return {
+    ok: Boolean(data.ok),
+    status: data.ok ? 'Running' : 'Stopped',
+    mode: data.mode,
+    pid: data.pid,
+    port: data.port,
+    startedAt: data.startedAt,
+    uptimeSeconds: data.uptimeSeconds,
+  };
 }
 
 export async function fetchServerInfo(): Promise<LocalServerInfo> {

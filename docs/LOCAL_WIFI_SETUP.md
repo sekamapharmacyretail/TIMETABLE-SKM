@@ -34,14 +34,8 @@ This app runs on **one designated Windows server PC** inside your office network
    - `Open on this PC: http://localhost:3000`
    - `Share on same Wi-Fi: http://192.168.1.50:3000` *(your PC's actual IP)*
 
-### Optional: Auto-Start When Windows Boots
-1. Press `Win + R`, type `shell:startup`, and press **Enter**.
-2. Create a file named `start-timetable.bat` inside that Startup folder:
-   ```bat
-   @echo off
-   cd /d C:\TIMETABLE-SKM
-   npm start
-   ```
+### Recommended: Auto-Start Before Login (Background, Auto-Restart)
+For production shop PC reliability (starts automatically at Windows boot **even before anyone signs in**, runs hidden with no PowerShell window, auto-restarts after crashes, prevents duplicate instances, and writes rotating logs), follow **`docs/WINDOWS_SERVER_RELIABILITY.md`** and run **`scripts\windows\install-server.bat`** as Administrator.
 
 ---
 

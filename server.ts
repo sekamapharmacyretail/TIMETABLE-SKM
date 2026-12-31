@@ -47,11 +47,151 @@ const DB_PATH = configuredDbPath
   : path.resolve(DEFAULT_DATA_DIR, 'timetable.sqlite');
 const DB_DIR = path.dirname(DB_PATH);
 const BACKUPS_DIR = path.resolve(DB_DIR, 'backups');
+const LOGS_DIR = process.env.LOG_DIR?.trim()
+  ? path.resolve(process.env.LOG_DIR.trim())
+  : path.resolve(__dirname, 'logs');
+const PID_FILE = path.resolve(LOGS_DIR, 'server.pid');
 const SAFE_BACKUP_NAME_RE = /^[a-zA-Z0-9._-]+\.(json|sqlite)$/;
 const MAX_DAILY_BACKUPS = 30;
+const MAX_LOG_FILES = 30;
+const SERVER_STARTED_AT = new Date().toISOString();
 
 fs.mkdirSync(DB_DIR, { recursive: true });
 fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+fs.mkdirSync(LOGS_DIR, { recursive: true });
+
+function localDateForLog(d = new Date()): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function writeServerLog(level: 'INFO' | 'WARN' | 'ERROR', message: string): void {
+  const line = `[${new Date().toISOString()}] [${level}] [PID ${process.pid}] ${message}\n`;
+  try {
+    const logPath = path.resolve(LOGS_DIR, `server-${localDateForLog()}.log`);
+    fs.appendFileSync(logPath, line, 'utf-8');
+  } catch {
+    // never crash on logging errors
+  }
+  if (level === 'ERROR') {
+    process.stderr.write(line);
+  } else {
+    process.stdout.write(line);
+  }
+}
+
+function pruneOldLogs(): void {
+  try {
+    const files = fs
+      .readdirSync(LOGS_DIR)
+      .filter((f) => /^server-\d{4}-\d{2}-\d{2}\.log$/.test(f))
+      .sort();
+    if (files.length <= MAX_LOG_FILES) return;
+    for (const file of files.slice(0, files.length - MAX_LOG_FILES)) {
+      const full = path.resolve(LOGS_DIR, file);
+      if (full.startsWith(LOGS_DIR + path.sep) && fs.existsSync(full)) {
+        fs.unlinkSync(full);
+      }
+    }
+  } catch {
+    // ignore log prune errors
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function isOurHealthEndpointResponding(): Promise<{
+  alive: boolean;
+  pid?: number;
+}> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${PORT}/api/health`, {
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) return { alive: false };
+    const data = (await res.json().catch(() => null)) as
+      | { ok?: boolean; mode?: string; pid?: number }
+      | null;
+    if (data?.ok === true && data.mode === 'local-sqlite') {
+      return { alive: true, pid: data.pid };
+    }
+  } catch {
+    // not responding yet
+  }
+  return { alive: false };
+}
+
+function writePidFile(): void {
+  try {
+    fs.writeFileSync(PID_FILE, String(process.pid), 'utf-8');
+  } catch (err) {
+    writeServerLog('WARN', `Could not write PID file: ${String(err)}`);
+  }
+}
+
+function removeOwnPidFile(): void {
+  try {
+    if (!fs.existsSync(PID_FILE)) return;
+    const content = fs.readFileSync(PID_FILE, 'utf-8').trim();
+    if (content === String(process.pid)) {
+      fs.unlinkSync(PID_FILE);
+    }
+  } catch {
+    // ignore cleanup error
+  }
+}
+
+async function ensureSingleInstanceBeforeDbOpen(): Promise<void> {
+  // Check PID file first
+  if (fs.existsSync(PID_FILE)) {
+    const rawPid = Number(fs.readFileSync(PID_FILE, 'utf-8').trim());
+    if (rawPid && rawPid !== process.pid && isProcessAlive(rawPid)) {
+      const health = await isOurHealthEndpointResponding();
+      if (health.alive) {
+        writeServerLog(
+          'INFO',
+          `Duplicate startup prevented: server is already running (PID ${health.pid ?? rawPid}) on port ${PORT}.`
+        );
+        process.exit(0);
+      }
+    }
+  }
+
+  // Fallback health probe in case PID file was deleted while server is still running
+  const health = await isOurHealthEndpointResponding();
+  if (health.alive) {
+    writeServerLog(
+      'INFO',
+      `Duplicate startup prevented: existing instance responded on port ${PORT} (PID ${health.pid ?? 'unknown'}).`
+    );
+    process.exit(0);
+  }
+}
+
+await ensureSingleInstanceBeforeDbOpen();
+pruneOldLogs();
+writePidFile();
+writeServerLog('INFO', `Starting TIMETABLE-SKM server (DB: ${DB_PATH})`);
+
+process.on('uncaughtException', (err) => {
+  writeServerLog('ERROR', `Uncaught exception: ${err.stack ?? err.message}`);
+  removeOwnPidFile();
+  process.exit(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  writeServerLog('ERROR', `Unhandled rejection: ${String(reason)}`);
+});
 
 const db = new DatabaseSync(DB_PATH);
 db.exec(`
@@ -338,7 +478,15 @@ app.use((_req, res, next) => {
 app.use(express.json({ limit: '5mb' }));
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, mode: 'local-sqlite' });
+  res.json({
+    ok: true,
+    status: 'Running',
+    mode: 'local-sqlite',
+    pid: process.pid,
+    port: PORT,
+    startedAt: SERVER_STARTED_AT,
+    uptimeSeconds: Math.floor(process.uptime()),
+  });
 });
 
 app.get('/api/server-info', (_req, res) => {
@@ -353,6 +501,7 @@ app.get('/api/server-info', (_req, res) => {
     lanUrls: getLocalLanUrls(PORT),
     dbFile: path.basename(DB_PATH),
     dbPath: DB_PATH,
+    logsDir: LOGS_DIR,
     backupsDir: BACKUPS_DIR,
     backupCount: backups.length,
     lastDailyBackup: dailyBackups[0]?.createdAt ?? null,
@@ -1359,18 +1508,93 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(PORT, HOST, () => {
+  const server = app.listen(PORT, HOST, () => {
     const lanUrls = getLocalLanUrls(PORT);
-    console.log(`Sekama Pharmacy Timetable running (${isProd ? 'production' : 'development'} mode)`);
-    console.log(`Local SQLite database: ${DB_PATH}`);
-    console.log(`Open on this PC: http://localhost:${PORT}`);
+    writeServerLog(
+      'INFO',
+      `Sekama Pharmacy Timetable running (${isProd ? 'production' : 'development'} mode) on http://${HOST}:${PORT}`
+    );
+    writeServerLog('INFO', `Local SQLite database: ${DB_PATH}`);
+    writeServerLog('INFO', `Logs directory: ${LOGS_DIR}`);
+    writeServerLog('INFO', `Open on this PC: http://localhost:${PORT}`);
     if (lanUrls.length > 0) {
-      console.log(`Share on same Wi-Fi: ${lanUrls.join(' , ')}`);
+      writeServerLog('INFO', `Share on same Wi-Fi: ${lanUrls.join(' , ')}`);
     }
   });
+
+  server.on('error', async (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      const health = await isOurHealthEndpointResponding();
+      if (health.alive) {
+        writeServerLog(
+          'INFO',
+          `Port ${PORT} is already serving TIMETABLE-SKM (PID ${health.pid ?? 'unknown'}). Exiting duplicate instance.`
+        );
+        removeOwnPidFile();
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+        process.exit(0);
+      }
+      writeServerLog(
+        'ERROR',
+        `Port ${PORT} is already in use by another program. Stop that program or change PORT.`
+      );
+    } else {
+      writeServerLog('ERROR', `HTTP server error: ${err.message}`);
+    }
+    removeOwnPidFile();
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+    process.exit(1);
+  });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    writeServerLog('INFO', `Received ${signal}. Shutting down gracefully...`);
+    for (const client of sseClients) {
+      try {
+        client.end();
+      } catch {
+        // ignore
+      }
+    }
+    sseClients.clear();
+    server.close(() => {
+      try {
+        db.exec('PRAGMA wal_checkpoint(PASSIVE);');
+        db.close();
+      } catch {
+        // ignore
+      }
+      removeOwnPidFile();
+      writeServerLog('INFO', 'Server stopped cleanly.');
+      process.exit(0);
+    });
+    setTimeout(() => {
+      removeOwnPidFile();
+      process.exit(0);
+    }, 4000).unref();
+  };
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start server:', err);
+  writeServerLog('ERROR', `Failed to start server: ${String(err)}`);
+  removeOwnPidFile();
+  try {
+    db.close();
+  } catch {
+    // ignore
+  }
   process.exit(1);
 });

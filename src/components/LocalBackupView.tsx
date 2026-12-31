@@ -14,12 +14,14 @@ import {
 } from 'lucide-react';
 import {
   fetchServerBackups,
+  fetchServerHealth,
   fetchServerInfo,
   importBackupJson,
   restoreServerBackup,
   runManualServerBackup,
   type LocalServerInfo,
   type ServerBackupFile,
+  type ServerHealthStatus,
 } from '../lib/localSync';
 
 interface LocalBackupViewProps {
@@ -40,6 +42,7 @@ export function LocalBackupView({
   onBackupRestored,
 }: LocalBackupViewProps) {
   const [info, setInfo] = useState<LocalServerInfo | null>(null);
+  const [health, setHealth] = useState<ServerHealthStatus | null>(null);
   const [backups, setBackups] = useState<ServerBackupFile[]>([]);
   const [backupsDir, setBackupsDir] = useState<string>('data/backups');
   const [loading, setLoading] = useState(true);
@@ -56,18 +59,30 @@ export function LocalBackupView({
   const [pendingServerRestore, setPendingServerRestore] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
 
+  const checkHealth = async () => {
+    try {
+      const h = await fetchServerHealth();
+      setHealth(h);
+    } catch {
+      setHealth({ ok: false, status: 'Stopped' });
+    }
+  };
+
   const loadAll = async () => {
     setLoading(true);
     setError(null);
     try {
-      const [infoData, backupData] = await Promise.all([
+      const [infoData, backupData, healthData] = await Promise.all([
         fetchServerInfo(),
         fetchServerBackups(),
+        fetchServerHealth().catch(() => ({ ok: false, status: 'Stopped' as const })),
       ]);
       setInfo(infoData);
       setBackups(backupData.backups);
       setBackupsDir(backupData.backupsDir);
+      setHealth(healthData);
     } catch (err) {
+      setHealth({ ok: false, status: 'Stopped' });
       setError(
         err instanceof Error ? err.message : 'Unable to load server details.'
       );
@@ -78,6 +93,10 @@ export function LocalBackupView({
 
   useEffect(() => {
     loadAll();
+    const timer = window.setInterval(() => {
+      checkHealth();
+    }, 10000);
+    return () => window.clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -287,12 +306,40 @@ export function LocalBackupView({
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-1 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-1 text-xs">
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+            <div className="text-slate-500">Server Status</div>
+            <div
+              className={`mt-1 font-semibold ${
+                health?.ok
+                  ? 'text-emerald-700'
+                  : health?.status === 'Stopped'
+                    ? 'text-rose-700'
+                    : 'text-slate-600'
+              }`}
+            >
+              {health?.ok
+                ? 'Running'
+                : health?.status === 'Stopped'
+                  ? 'Stopped'
+                  : 'Checking...'}
+            </div>
+            {health?.ok && health.pid ? (
+              <div className="mt-0.5 font-mono text-[10px] text-slate-500">
+                PID {health.pid}
+              </div>
+            ) : null}
+          </div>
           <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
             <div className="text-slate-500">Storage</div>
             <div className="mt-1 font-semibold text-slate-900">
               SQLite (WAL Mode)
             </div>
+            {info?.logsDir ? (
+              <div className="mt-0.5 font-mono text-[10px] text-slate-500 truncate" title={info.logsDir}>
+                Logs: {info.logsDir}
+              </div>
+            ) : null}
           </div>
           <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
             <div className="text-slate-500">Saved Months</div>
